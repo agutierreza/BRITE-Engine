@@ -294,6 +294,7 @@ class RaylibRenderBackend : public IRenderBackend {
         int useTexEmissive = -1;
         int metallicValue = -1;
         int roughnessValue = -1;
+        int specularFactor = -1;
         int occlusionStrength = -1;
         int normalScale = -1;
         int unlit = -1;

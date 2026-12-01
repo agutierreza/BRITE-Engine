@@ -2470,6 +2470,7 @@ void RaylibRenderBackend::EnsurePbrShader(const PbrVariant& variant) {
     m_pbrLocs.useTexEmissive = loc("useTexEmissive");
     m_pbrLocs.metallicValue = loc("metallicValue");
     m_pbrLocs.roughnessValue = loc("roughnessValue");
+    m_pbrLocs.specularFactor = loc("specularFactor");
     m_pbrLocs.occlusionStrength = loc("occlusionStrength");
     m_pbrLocs.normalScale = loc("normalScale");
     m_pbrLocs.unlit = loc("unlit");
@@ -2692,6 +2693,9 @@ bool RaylibRenderBackend::ApplyMaterial(const BRITE::PBRMaterial& material, cons
                                    hasFile ? fileMaterial->RoughnessFactor : 0.0f, roughMap, material.Roughness);
     ::SetShaderValue(*shader, m_pbrLocs.metallicValue, &metallic, SHADER_UNIFORM_FLOAT);
     ::SetShaderValue(*shader, m_pbrLocs.roughnessValue, &roughness, SHADER_UNIFORM_FLOAT);
+    // The draw's Specular, on every mesh of it and set on every mesh drawn, so one draw's matte surface never stays on
+    // the next. No file's own (KHR_materials_specular is not read).
+    ::SetShaderValue(*shader, m_pbrLocs.specularFactor, &material.Specular, SHADER_UNIFORM_FLOAT);
     // The file's occlusion strength for its own map; the whole map for a draw's.
     const float occlusionStrength =
         (material.AOMap == BRITE::NullTextureHandle && hasFile) ? fileMaterial->OcclusionStrength : 1.0f;

@@ -294,6 +294,19 @@ struct PBRMaterial {
     // for a file that writes neither, and for every mesh built in code.
     float Metallic = 0.0f;
     float Roughness = 1.0f;
+    // How much of its lights a non-metal reflects, as a share of what every non-metal reflects by default: glTF's
+    // KHR_materials_specular specularFactor. Schlick's Fresnel runs from F0 = 0.04 x Specular head on to F90 =
+    // Specular at a grazing angle, so 1 is the usual dielectric -- exactly as before -- and 0 is fully matte: no
+    // highlight and no sheen at any angle, the environment map's reflection gone too, and all the light diffuse.
+    //
+    // WHY A ROUGH SURFACE STILL SHINES. A fixed F0 of 0.04 reads as little head on, but Schlick's term climbs toward 1
+    // as the half vector turns away from the view, and roughness only spreads the highlight, it does not remove it:
+    // looking toward a low sun across rough flat ground, the half vector lies far from the view and the specular can
+    // outshine a dark albedo's diffuse several times over, whatever colour the surface has -- a pale, light-coloured
+    // sheen. Roughness cannot take it out; Specular can. A metal's reflectance is its albedo whatever this says
+    // (blended by Metallic). Held to 0..1. Applies to every mesh of the draw: a loaded file's own
+    // KHR_materials_specular is not read.
+    float Specular = 1.0f;
     // Draw the albedo as authored -- tint times vertex colour times albedo
     // texture -- with no lights, no ambient, no tone mapping and no fog: for a
     // sky, a painted backdrop or a light-emitting sign. The scalars and every

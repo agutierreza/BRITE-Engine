@@ -92,6 +92,9 @@ uniform int useTexEmissive;
 uniform vec4  colDiffuse;
 uniform float metallicValue;
 uniform float roughnessValue;
+// PBRMaterial::Specular (KHR_materials_specular's specularFactor): a non-metal's reflectance runs from 0.04 x this head
+// on to this at a grazing angle. 1 is the usual dielectric; 0 is matte.
+uniform float specularFactor;
 // glTF's occlusionTexture.strength: 0 leaves the ambient untouched, 1 is the map
 // in full.
 uniform float occlusionStrength;
@@ -171,14 +174,16 @@ vec2 SampleSphericalMap(vec3 v)
     return uv;
 }
 
-vec3 SchlickFresnel(float hDotV,vec3 refl)
+// Schlick's Fresnel from refl head on to f90 at a grazing angle.
+vec3 SchlickFresnel(float hDotV, vec3 refl, float f90)
 {
-    return refl + (1.0 - refl)*pow(clamp(1.0 - hDotV, 0.0, 1.0), 5.0);
+    return refl + (vec3(f90) - refl)*pow(clamp(1.0 - hDotV, 0.0, 1.0), 5.0);
 }
 
-vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness)
+// The environment's Fresnel, which a rough surface reaches less of at a grazing angle: toward f90 x (1 - roughness).
+vec3 fresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness, float f90)
 {
-    return F0 + (max(vec3(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+    return F0 + (max(vec3(f90*(1.0 - roughness)), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
 float GgxDistribution(float nDotH,float roughness)
@@ -371,8 +376,13 @@ vec3 ComputePBR()
     vec3 emissive = emissiveLight;
     if (useTexEmissive == 1) emissive *= pow(texture(emissiveMap, fragTexCoord*tiling + offset).rgb, vec3(2.2));
 
-    vec3 F0 = vec3(0.04);
+    // The reflectance: a non-metal's 0.04 head on and all of it at a grazing angle, each times the material's
+    // Specular; a metal's is its albedo head on and all of it at a grazing angle, whatever Specular says. At Specular 1
+    // both are exactly what they always were.
+    float specularShare = clamp(specularFactor, 0.0, 1.0);
+    vec3 F0 = vec3(0.04*specularShare);
     F0 = mix(F0, albedo, metallic);
+    float F90 = specularShare + (1.0 - specularShare)*metallic;
     vec3 Lo = vec3(0.0);
 
     for (int i = 0; i < numOfLights; i++)
@@ -411,7 +421,7 @@ vec3 ComputePBR()
 
         float D = GgxDistribution(nDotH, roughness);
         float G = GeomSmith(nDotV, nDotL, roughness);
-        vec3 F = SchlickFresnel(hDotV, F0);
+        vec3 F = SchlickFresnel(hDotV, F0, F90);
 
         vec3 numerator    = D * G * F;
         float denominator = 4.0 * nDotV * nDotL;
@@ -426,7 +436,7 @@ vec3 ComputePBR()
 
     vec3 ambientFinal = vec3(0.0);
     if (useIBL == 1) {
-        vec3 F = fresnelSchlickRoughness(max(dot(N, V), 0.0), F0, roughness);
+        vec3 F = fresnelSchlickRoughness(max(dot(N, V), 0.0), F0, roughness, F90);
         vec3 kS = F;
         vec3 kD = 1.0 - kS;
         kD *= 1.0 - metallic;
@@ -443,11 +453,11 @@ vec3 ComputePBR()
         // Sample prefilter map at mip level based on roughness
         vec3 prefilteredColor = textureLod(prefilterMap, refUV, roughness * MAX_REFLECTION_LOD).rgb;
 
-        // Use analytical BRDF instead of texture LUT
+        // Use analytical BRDF instead of texture LUT: the split sum's scale on F0 and its bias on F90.
         vec2 brdf = EnvBRDFApprox(roughness, max(dot(N, V), 0.0));
-        vec3 specular = prefilteredColor * (F * brdf.x + brdf.y);
+        vec3 reflected = prefilteredColor * (F * brdf.x + F90 * brdf.y);
 
-        ambientFinal = (kD * diffuse + specular) * ao;
+        ambientFinal = (kD * diffuse + reflected) * ao;
     } else {
         // The flat ambient: the pass's ambient colour and strength, on the
         // albedo. The old form ADDED ambientColor to the albedo, which lit a

@@ -612,6 +612,7 @@ if(BRITE_BUILD_TESTS)
             tests/AdditiveBlendTests.cpp
             tests/SunShadowTests.cpp
             tests/ReflectionTests.cpp
+            tests/MaterialSpecularTests.cpp
             tests/ReflectionBlurTests.cpp
             tests/ReflectionMultisampleTests.cpp
             tests/InstancingTests.cpp
