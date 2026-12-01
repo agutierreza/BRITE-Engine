@@ -28,8 +28,9 @@ cold clone, with nothing else installed (no vcpkg, no Visual Studio, no Python).
 pacman -S mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja
 ```
 
-3. **Network access to github.com at configure time.** CMake downloads the dependencies as archives from GitHub (11 of
-   them with every module on; fewer with modules off -- see below). `git` is not needed to build, only to clone.
+3. **Network access to github.com at configure time.** CMake downloads the dependencies as archives from GitHub (10 of
+   them for BRITE's own default build, GoogleTest included; 11 with the profiler on; fewer with modules off -- see
+   below). `git` is not needed to build, only to clone.
 4. **A graphics driver with OpenGL 3.3** to open a window. Some of BRITE's tests open one too.
 
 **Unverified:** GCC, MSVC and Visual Studio generators; Linux and macOS (the CMake links Windows system libraries under
@@ -50,11 +51,14 @@ ctest --test-dir build --output-on-failure
   engine and everything linked to it (`BRITE_ENABLE_SANITIZERS`, on by default only for Debug): slower, but a memory error
   is named where it happens. Release switches them off.
 * On the verified machine a cold configure took about 45 s (it downloads every dependency), the build about 50 s, and
-  BRITE's own suite, about 200 cases, under a minute.
+  BRITE's own suite, then about 200 cases, under a minute. The suite lists 485 cases today; that run has not been timed
+  again.
 * `ctest` runs **BRITETests**, which is built only when BRITE is the top-level project. **Several tests open a window**
   (a hidden one, but it needs the OpenGL driver). Build every target before running ctest: one test reads a manifest the
   build writes.
-* The same build compiles `examples/hello` (below) into `build/examples/hello/hello.exe`.
+* The same build compiles `examples/hello` (below) into `build/examples/hello/hello.exe`, and `examples/lit_cube` -- a
+  cube drawn by the lit (PBR) path, from geometry made in code, under a sun and an ambient light -- into
+  `build/examples/lit_cube/lit_cube.exe`.
 
 ## Use BRITE from your own project
 
@@ -111,7 +115,7 @@ The things to know:
 * **Turn off the modules you do not use**, as above: each `BRITE_BUILD_*` option that is off is a library not built and
   archives not downloaded. They default to ON.
 * Set the options **before** `add_subdirectory`.
-* When you add BRITE this way it builds neither its own tests nor `examples/hello`.
+* When you add BRITE this way it builds neither its own tests nor its examples.
 
 `examples/hello/main.cpp`, the application:
 
@@ -226,7 +230,7 @@ All are ON by default. A module's dependencies are fetched only when it is on.
 | Option | Library target | What it is | What it fetches |
 |---|---|---|---|
 | *(always)* | `BRITE::Core` | the application, scenes, input layer, ECS components, render pass, the interfaces | EnTT v3.13.1, spdlog v1.17.0 |
-| `BRITE_BUILD_RAYLIB` | `BRITE::Raylib` | window, input, rendering, glTF models, PBR shader | raylib (the `master` archive), nlohmann_json v3.11.3 |
+| `BRITE_BUILD_RAYLIB` | `BRITE::Raylib` | window, input, rendering, glTF models, PBR shader | raylib (one pinned commit of its `master`), nlohmann_json v3.11.3 |
 | `BRITE_BUILD_BOX2D` | `BRITE::Box2D` | the 2D physics backend and the area-of-interest system | Box2D v3.0.0 |
 | `BRITE_BUILD_BOX3D` | `BRITE::Box3D` | the 3D physics backend | Box3D (the `main` archive) |
 | `BRITE_BUILD_AUDIO` | `BRITE::Audio` | the sounds a scene keeps | SoLoud RELEASE_20200207 |
@@ -236,16 +240,17 @@ All are ON by default. A module's dependencies are fetched only when it is on.
 | `BRITE_ENABLE_PROFILER` | *(in the core)* | the Tracy profiler (below); **OFF by default** | Tracy v0.10, when on |
 | `BRITE_ENABLE_SANITIZERS` | | ASan and UBSan; default ON for Debug builds only | |
 | `BRITE_BUILD_TESTS` | `BRITETests` | BRITE's own suite; default ON only at the top level | GoogleTest v1.14.0 |
-| `BRITE_BUILD_EXAMPLES` | `hello` | `examples/hello`; default ON only at the top level; needs raylib | |
+| `BRITE_BUILD_EXAMPLES` | `hello`, `lit_cube` | `examples/hello` and `examples/lit_cube`; default ON only at the top level; needs raylib | |
 
-raylib, Box3D and rlImGui are fetched from a moving branch, and not pinned: a clean configure next month can build
-different code than a build today.
+Box3D and rlImGui are fetched from a moving branch, and not pinned: a clean configure next month can build different
+code than a build today. raylib is pinned to one commit of its `master` branch, and moves only when that pin is changed.
 
 ## The frame
 
 `Application::Run` runs a fixed-timestep loop, 60 ticks a second by default (`SetFixedTimeStep`), with rendering
-decoupled from it (target 144 frames a second; `SetTargetFPS`). Time carried over from one frame to the next accumulates;
-each whole tick runs the scenes, and a frame that finishes no tick draws the last state again.
+decoupled from it (target 144 frames a second; `SetTargetFPS`). Time carried over from one frame to the next accumulates
+(a frame longer than 0.25 s counts as 0.25 s); each whole tick runs the scenes, and a frame that finishes no tick draws
+the last state again.
 
 Each tick walks the scene stack top down until a scene whose `BlocksUpdate()` is true, and runs these on each. This is the
 real order, from `Application.cpp`:
@@ -257,9 +262,12 @@ real order, from `Application.cpp`:
 4. `PhysicsSystem::Step` -- the solver steps, and the result is copied back into `TransformComponent`;
 5. `Scene::OnRenderPrepStep(dt)` -- camera work, interpolation.
 
-Before the five, once per tick, `Application::OnFixedTick(dt)` runs. Rendering follows, bottom up through the scenes that
-are visible (`BlocksRender()`): each scene's `OnRender(BRITE::RenderPass&)`. Changing the scene stack (`PushScene`,
-`PopScene`, `ChangeScene`) is deferred to the start of the next frame, so a scene may call them from its own hooks.
+Before the five, once per tick, `Application::OnFixedTick(dt)` runs, after that tick's input is flushed and before any
+scene reads it. Rendering follows, once per frame, bottom up through the scenes that are visible (from the top of the
+stack down to the first whose `BlocksRender()` is true): each scene's `OnRender(BRITE::RenderPass&)`, all into one pass.
+Changing the scene stack (`PushScene`, `PopScene`, `ChangeScene`) is deferred to the start of the next frame, so a scene
+may call them from its own hooks. A pushed scene's `OnStart` runs then, and a removed one's `OnShutdown`; `ChangeScene`
+replaces the whole stack, not only the top scene.
 
 The hooks of `Scene`, from `include/Framework/Scene.hpp`:
 
