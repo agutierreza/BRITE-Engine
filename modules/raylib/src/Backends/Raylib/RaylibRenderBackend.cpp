@@ -2205,20 +2205,18 @@ bool RaylibRenderBackend::RenderShadows(const BRITE::RenderPass& pass, int targe
         centre.x = Cascades::SnapToTexel(centre.x, texel);
         centre.y = Cascades::SnapToTexel(centre.y, texel);
 
-        // The casters that can reach this cascade -- every skinned one -- and the nearest of them to the sun, which
-        // sets the box's near side.
+        // The casters that can reach this cascade -- every skinned one. The box's depth is the slice's own: a caster
+        // beyond its near side, toward the sun, is drawn onto that side (pancaking, shadow_depth.fs), so one large
+        // caster far off does not stretch the range, and with it DepthBias, which is a share of the range.
         int draws = 0;
-        float sunward = centre.z + radius;
         for (std::size_t k = 0; k < casters.size(); ++k) {
             const Caster& caster = casters[k];
             const bool reaching =
                 caster.skinned || Cascades::CasterReachesCascade({caster.centre.x, caster.centre.y, caster.centre.z},
                                                                  caster.radius, {centre.x, centre.y, centre.z}, radius);
             reaches[k][static_cast<std::size_t>(c)] = reaching;
-            if (!reaching)
-                continue;
-            ++draws;
-            sunward = std::max(sunward, caster.centre.z + caster.radius);
+            if (reaching)
+                ++draws;
         }
         for (std::size_t k = 0; k < instancedCasters.size(); ++k) {
             const InstancedCaster& caster = instancedCasters[k];
@@ -2229,14 +2227,14 @@ bool RaylibRenderBackend::RenderShadows(const BRITE::RenderPass& pass, int targe
                                                     {centre.x, centre.y, centre.z}, radius))
                     continue;
                 reached.push_back(static_cast<std::uint32_t>(copy));
-                sunward = std::max(sunward, at.z + caster.radii[copy]);
             }
             if (!reached.empty())
                 ++draws; // one draw for all the copies of this mesh that reach the cascade
         }
-        // The light's view looks down -z: the box spans depths from the sunward caster to the slice's far side.
-        projections[static_cast<std::size_t>(c)] = ::MatrixOrtho(
-            centre.x - radius, centre.x + radius, centre.y - radius, centre.y + radius, -sunward, -(centre.z - radius));
+        // The light's view looks down -z: the box spans the slice's depths, sunward side to far side.
+        projections[static_cast<std::size_t>(c)] =
+            ::MatrixOrtho(centre.x - radius, centre.x + radius, centre.y - radius, centre.y + radius,
+                          -(centre.z + radius), -(centre.z - radius));
         frame->lightViewProjection[c] = ::MatrixMultiply(lightView, projections[static_cast<std::size_t>(c)]);
         const int tileX = c % tilesAcross, tileY = c / tilesAcross;
         frame->rect[c][0] = static_cast<float>(tileX) / static_cast<float>(tilesAcross);
@@ -2252,6 +2250,7 @@ bool RaylibRenderBackend::RenderShadows(const BRITE::RenderPass& pass, int targe
         report.Radius = radius;
         report.Texel = texel;
         report.FarEdge = edgeFar;
+        report.DepthRange = -2.0f / projections[static_cast<std::size_t>(c)].m10; // MatrixOrtho's -2 / depth
         report.CasterDraws = draws;
         m_shadowReport.push_back(report);
     }

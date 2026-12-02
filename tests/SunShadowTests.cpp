@@ -270,9 +270,9 @@ TEST_F(SunShadow, TheShadowFadesOverTheLastTenthOfTheDistance) {
 // bare ground at N.L = sin 10 = 0.1736 -- a surface the map sees edge on, where a shadow map shadows its own receiver
 // in stripes (acne). With the default NormalBias (1.5 texels) the bare ground reads as it does with no shadow at all;
 // the mean over a patch of 16 x 16 pixels well away from the sheet's shadow is the test.
-// It guards the OUTCOME, not the normal bias alone: the depth pass's slope-scaled polygon offset also keeps this
-// receiver clean, and the mutant that drops the normal bias from pbr.fs SURVIVES this case (run once). Where the normal
-// bias alone decides -- a thin caster close to its receiver -- has no case yet.
+// It guards the OUTCOME, not the normal bias alone: the depth pass's slope-scaled offset (shadow_depth.fs) also keeps
+// this receiver clean, and the mutant that drops the normal bias from pbr.fs SURVIVES this case (run once). Where the
+// normal bias alone decides -- a thin caster close to its receiver -- has no case yet.
 TEST_F(SunShadow, TheNormalBiasKeepsAGrazingSunFromShadowingItsOwnReceiver) {
     auto patchMean = [&](BRITE::RenderPass pass) {
         pass.Lights.front().Direction = {std::cos(10.0f * BRITE::Deg2Rad), -std::sin(10.0f * BRITE::Deg2Rad), 0.0f};
@@ -293,7 +293,7 @@ TEST_F(SunShadow, TheNormalBiasKeepsAGrazingSunFromShadowingItsOwnReceiver) {
 // THE NORMAL BIAS DECIDES, where the filter reaches farther than the depth pass's offset covers: the same grazing sun
 // under ShadowFilter::Poisson, whose sixteen taps reach 2.5 texels from the point (pbr.fs), at 10 and at 5 degrees. A
 // tap 2.5 texels across a receiver the light meets at angle t sits 2.5 x tan(90 - t) texels deeper in the map: at 10
-// degrees 2.5 x 5.67 = 14.2 texels of depth slope, where the polygon offset (1.5 x slope + 2 units) covers about 8.5
+// degrees 2.5 x 5.67 = 14.2 texels of depth slope, where the depth offset (1.5 x slope + 2 units) covers about 8.5
 // -- so without the normal bias the bare ground shadows itself. The default NormalBias (1.5 texels, more where the
 // light grazes) pushes the point off its surface far enough.
 // JUDGED AS A SHARE OF THE SUN'S OWN TERM, since at a grazing sun that term is small: the bare ground takes the ambient
@@ -340,4 +340,61 @@ TEST_F(SunShadow, TheNormalBiasKeepsAPoissonFilteredGrazingSunFromShadowingItsOw
                                        << bare << ", unbiased " << acne << ", " << lostUnbiased * 100.0f
                                        << "% of the sun lost)";
     }
+}
+
+// PANCAKING. A cascade's box spans its own slice's depth along the light, not out to the farthest caster toward the
+// sun; a caster beyond that side is flattened onto it and still shades the slice. Here (one cascade, out to 20) the
+// slice runs 0.05..20 down the view, so its centre is near the origin and its radius sqrt(2^2 + 2^2 + 9.975^2) =
+// sqrt(107.5006) = 10.3683, rounded up to a sixteenth: 165.89 sixteenths, so 166 / 16 = 10.375. The box spans the
+// slice's depths, 10.375 either side of its centre, so it is 2 x 10.375 = 20.75 deep. The light's view, looking along
+// (1, -1, 0) / sqrt 2, has its depth axis z = (y - x) / sqrt 2. A sheet 1 across at height 20, over x -20.5..-19.5,
+// sits at z = 40 / sqrt 2 = 28.3: far beyond the box's sunward side at about 10.4, and out of the camera's sight. Its
+// shadow falls 20 along +x, on the ground at (0, 0).
+// Mutation: the depth shader's hold dropped (the vertex's own depth kept, shadow_depth.vs) -> the sheet is clipped at
+// the near side and casts nothing, red (run: this case and Instancing's refused-variant case go red).
+TEST_F(SunShadow, ACasterBeyondTheBoxTowardTheSunStillShadesIt) {
+    BRITE::RenderPass pass = Pass(Lit(Flat(-20.5f, -0.5f, -19.5f, 0.5f, 20.0f)));
+    const std::vector<float> linear = Draw(pass);
+    EXPECT_NEAR(At(linear, 0.0f, 0.0f), SHADOWED, 0.01f);
+    EXPECT_GT(At(linear, -1.5f, 0.0f), SUNLIT_AT_LEAST);
+    const auto& cascades = m_backend.LastShadowCascades();
+    ASSERT_EQ(cascades.size(), 1u);
+    // The radius and the depth worked out above: 10.375, and 20.75 deep. A sixteenth more on the radius would make
+    // the box 20.875, well outside the tolerance.
+    EXPECT_FLOAT_EQ(cascades[0].Radius, 10.375f);
+    EXPECT_NEAR(cascades[0].DepthRange, 20.75f, 0.05f);
+}
+
+// A FAR, LARGE CASTER DOES NOT TAKE A SMALL ONE'S CONTACT SHADOW (issue 41). A cube of half-size 0.25 stands on the
+// ground at the origin, over x -0.25..0.25 and up to 0.5; the sun throws its shadow onto the ground at x 0.25..0.75,
+// touching its foot. Beside it, a sheet 2000 x 6 on the ground plane over x -2200..-200 -- a mesh batched over a wide
+// area -- whose bounding sphere reaches the cascade while its triangles are far outside it, and shade nothing here. The
+// sphere is centred at x -1200 with radius 1000 x sqrt 3 = 1732: its box's half-diagonal, 1000, grown by the bound on
+// the draw's transform (the Frobenius norm of its 3x3, sqrt 3 for the identity). Its sunward side is at
+// z = 1200 / sqrt 2 + 1732 = 2580.6. Fitted out to that side, the box would be 2580.6 + 10.4 = 2591 deep and DepthBias
+// (0.0006 of it) about 1.55 units: more than the 0.35 between the ground at x 0.5 and the cube's face along the light,
+// so the ground there would read as lit. Fitted to the slice, the box is 20.75 deep (the same slice as the case above:
+// radius 10.375, twice that deep) and the bias 0.0006 x 20.75 = 0.012. So the ground at (0.5, 0) is in shadow with the
+// large caster as without it, and the box's depth is the same both ways.
+// Mutation: the box's near side fitted to the most sunward caster again -> the depth is 2591 and the contact shadow is
+// lost, red (run: the ground at (0.5, 0) read 0.469, lit, where 0.25 is shadowed).
+TEST_F(SunShadow, AFarLargeCasterLeavesASmallCastersContactShadowAndTheDepthRange) {
+    const BRITE::ModelDrawCommand cube = Lit(Cube(0.0f, 0.25f, 0.0f, 0.25f));
+    BRITE::RenderPass alone = Pass(cube);
+    const std::vector<float> without = Draw(alone);
+    ASSERT_EQ(m_backend.LastShadowCascades().size(), 1u);
+    const float depthAlone = m_backend.LastShadowCascades()[0].DepthRange;
+
+    BRITE::RenderPass beside = Pass(cube);
+    beside.ModelCommands.push_back(Lit(Flat(-2200.0f, -3.0f, -200.0f, 3.0f, 0.0f)));
+    const std::vector<float> with = Draw(beside);
+    const auto& cascades = m_backend.LastShadowCascades();
+    ASSERT_EQ(cascades.size(), 1u);
+    EXPECT_EQ(cascades[0].CasterDraws, 3) << "the large caster reaches the cascade";
+    EXPECT_FLOAT_EQ(cascades[0].DepthRange, depthAlone);
+    EXPECT_NEAR(cascades[0].DepthRange, 20.75f, 0.05f) << "the slice's own depth, worked out above: 2 x 10.375";
+
+    EXPECT_NEAR(At(without, 0.5f, 0.0f), SHADOWED, 0.01f);
+    EXPECT_NEAR(At(with, 0.5f, 0.0f), SHADOWED, 0.01f);
+    EXPECT_GT(At(with, -1.5f, 0.0f), SUNLIT_AT_LEAST);
 }

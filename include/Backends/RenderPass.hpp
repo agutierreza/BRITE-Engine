@@ -235,10 +235,12 @@ struct BloomSettings {
 // receive. Off unless Enabled; a pass with no 3D camera, or whose LightIndex names no directional light, has none.
 //
 // Each cascade's map is fitted to the sphere around its slice of the view and moved only in whole texels, so it does
-// not swim as the camera moves or turns. A caster is drawn into a cascade only when its bounds can reach it -- the
-// CPU's cost is draws, about one per caster mesh per cascade -- and a skinned mesh is judged by its bounds at rest. The
-// shadow fades out over the last tenth of Distance, so its far edge never shows as a line. The lit shader is compiled
-// once per feature set, so a pass without shadows never runs the shadow code.
+// not swim as the camera moves or turns. Its depth along the light is the slice's own too: a caster beyond it toward
+// the sun is flattened onto its near side and still shades it, so the map's depth -- and DepthBias with it -- does not
+// grow with the scene, however large a batched caster is. A caster is drawn into a cascade only when its bounds can
+// reach it -- the CPU's cost is draws, about one per caster mesh per cascade -- and a skinned mesh is judged by its
+// bounds at rest. The shadow fades out over the last tenth of Distance, so its far edge never shows as a line. The lit
+// shader is compiled once per feature set, so a pass without shadows never runs the shadow code.
 enum class ShadowFilter {
     Hard,    // one hardware-compared lookup: a crisp edge, two texels soft
     Pcf3x3,  // nine lookups: an edge about four texels soft
@@ -265,8 +267,9 @@ struct ShadowSettings {
     // wants its first edge beyond 25.
     float Splits[3] = {0.0f, 0.0f, 0.0f};
     ShadowFilter Filter = ShadowFilter::Pcf3x3;
-    // Bias against a surface shadowing itself: DepthBias in the map's 0..1 depth, NormalBias as a push of the receiving
-    // point along its normal, in texels of its cascade -- so it scales with the cascade, as acne does.
+    // Bias against a surface shadowing itself: DepthBias in the map's 0..1 depth -- a share of the cascade's depth,
+    // which is its slice's diameter -- NormalBias as a push of the receiving point along its normal, in texels of its
+    // cascade -- so both scale with the cascade, as acne does.
     float DepthBias = 0.0006f;
     float NormalBias = 1.5f;
 };

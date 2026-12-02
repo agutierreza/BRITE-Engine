@@ -110,14 +110,16 @@ class RaylibRenderBackend : public IRenderBackend {
 
     // What the last pass with shadows drew, one entry per cascade, nearest first; empty when the last pass drew none.
     // For tests and tools: the cascade's square in the light's view (its centre, snapped to whole texels, and its
-    // half-size), a texel's size in world units, its far edge along the view, and how many caster draws it took: one
-    // a mesh of a model draw, one a mesh of an instanced draw for all its copies that reach the cascade.
+    // half-size), a texel's size in world units, its far edge along the view, its box's depth along the light, and how
+    // many caster draws it took: one a mesh of a model draw, one a mesh of an instanced draw for all its copies that
+    // reach the cascade.
     struct ShadowCascadeReport {
         float CentreX = 0.0f;
         float CentreY = 0.0f;
         float Radius = 0.0f;
         float Texel = 0.0f;
         float FarEdge = 0.0f;
+        float DepthRange = 0.0f; // in world units; DepthBias is a share of it
         int CasterDraws = 0;
     };
     const std::vector<ShadowCascadeReport>& LastShadowCascades() const {

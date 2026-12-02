@@ -941,8 +941,6 @@ void ShadowAtlas::Begin() {
     glClear(GL_DEPTH_BUFFER_BIT);
     glEnable(GL_DEPTH_TEST);
     glDisable(GL_CULL_FACE);
-    glEnable(GL_POLYGON_OFFSET_FILL);
-    glPolygonOffset(1.5f, 2.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -995,7 +993,6 @@ void ShadowAtlas::Tile(int x, int y, int size) {
 }
 
 void ShadowAtlas::End() {
-    glDisable(GL_POLYGON_OFFSET_FILL);
     glEnable(GL_CULL_FACE);
     glDisable(GL_DEPTH_TEST);
     glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(m_savedFramebuffer));

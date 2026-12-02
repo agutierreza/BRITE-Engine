@@ -236,8 +236,9 @@ class ShadowAtlas {
     // The atlas at this size, made or kept; false, logged once, when the device cannot make it.
     bool Prepare(int width, int height);
     // Binds it, clears its depth, and sets the depth pass's state: depth test and writes on, no culling (a single
-    // sheet casts from either side), a slope-scaled polygon offset against acne. End puts back the framebuffer, the
-    // viewport and rlgl's own state.
+    // sheet casts from either side). The slope-scaled offset against acne is the depth shader's own, as is the clamp
+    // of a caster beyond the box onto it (shadow_depth.fs). End puts back the framebuffer, the viewport and rlgl's own
+    // state.
     void Begin();
     void Tile(int x, int y, int size);
     void End();
