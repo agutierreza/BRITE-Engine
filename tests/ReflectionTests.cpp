@@ -419,10 +419,10 @@ TEST_F(Reflection, ANormalsLeanMovesWhereThePlanarReflectionIsRead) {
 }
 
 // THE REFLECTION'S TARGETS ARE KEPT BY SIZE AND FREED WHEN IDLE, as the HDR chain's sets are. A planar pass at the full
-// size and one at half make two targets (32 x 32 and 16 x 16). Then only the full one, for IdlePasses + 10 rounds:
-// each planar pass counts two passes (the reflection's own draw and the pass's), so the half target, last used before
-// the rounds, stands unused for 2 (IdlePasses + 10) passes -- more than IdlePasses: freed. The full one is drawn every
-// round: kept. A pass with no plane draws none, and the last pass's reflection then reads as none.
+// size and one at half make two targets (32 x 32 and 16 x 16). Then only the full one, for IdlePasses + 10 rounds: the
+// half target, last used before the rounds, stands unused for IdlePasses + 10 passes -- more than IdlePasses: freed.
+// The full one is drawn every round: kept. A pass with no plane draws none, and the last pass's reflection then reads
+// as none.
 // Mutations: one target kept, whatever the sizes (MaxSlots 1) -> one held after the first two passes, red; ForgetIdle
 //   freeing nothing -> two held after the rounds, red.
 TEST_F(Reflection, ItsTargetsAreKeptBySizeAndFreedWhenIdle) {
@@ -446,4 +446,29 @@ TEST_F(Reflection, ItsTargetsAreKeptBySizeAndFreedWhenIdle) {
     none.Reflections.Planar = false;
     WaterPicture(none);
     EXPECT_FALSE(m_backend.ReadLastPlanarReflection(width, height, reflection));
+}
+
+// A PLANAR PASS IS ONE PASS ON THE IDLE CLOCK, however many lists of draws it draws (the reflection's and its own,
+// each under a serial of its own for the pose caches). The half-size target is last drawn into on the second pass, P;
+// each later pass p frees a target unused for more than IdlePasses passes, p - P > IdlePasses. So after IdlePasses
+// planar passes at the full size (p = P + IdlePasses, unused for exactly IdlePasses) it is still held, and the next
+// pass (P + IdlePasses + 1) frees it.
+// Mutation: the pass serial bumped for each list of draws as well (three a planar pass) -> the half target freed
+// after a third as many passes, red at the first count.
+TEST_F(Reflection, APlanarPassIsOnePassOnTheIdleClock) {
+    const BRITE::ModelHandle water = Water(0.0f);
+    BRITE::RenderPass full = PlanarPass(water, true);
+    WaterPicture(full);
+    BRITE::RenderPass half = PlanarPass(water, true);
+    WaterPicture(half, SIZE / 2);
+    ASSERT_EQ(m_backend.PlanarReflectionTargetsHeld(), 2);
+    const std::uint64_t idle = BRITE::Backends::Raylib::RaylibRenderBackend::HdrIdlePasses();
+    for (std::uint64_t round = 0; round < idle; ++round) {
+        BRITE::RenderPass again = PlanarPass(water, true);
+        WaterPicture(again);
+    }
+    EXPECT_EQ(m_backend.PlanarReflectionTargetsHeld(), 2) << "unused for IdlePasses passes: still held";
+    BRITE::RenderPass last = PlanarPass(water, true);
+    WaterPicture(last);
+    EXPECT_EQ(m_backend.PlanarReflectionTargetsHeld(), 1) << "unused for one pass more: freed";
 }

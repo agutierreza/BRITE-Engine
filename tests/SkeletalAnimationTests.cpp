@@ -50,6 +50,8 @@
 #include "ScratchFolder.hpp"
 
 #include <raylib.h>
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
 
 #if __has_include(<Content/ContentRoot.hpp>)
 #include <Backends/Raylib/RaylibContentLoads.hpp>
@@ -63,6 +65,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1264,6 +1267,34 @@ int RedAt(const std::vector<BRITE::Color>& pixels, float x, float y) {
     return static_cast<int>(pixels.at(static_cast<std::size_t>(row * SIZE + column)).r);
 }
 
+// Every line logged through the default logger while it lives, counted by what it says (as in
+// ReflectionMultisampleTests).
+class LogCapture {
+  public:
+    LogCapture() : m_sink(std::make_shared<spdlog::sinks::ostream_sink_mt>(m_lines)) {
+        spdlog::default_logger()->sinks().push_back(m_sink);
+    }
+    ~LogCapture() {
+        auto& sinks = spdlog::default_logger()->sinks();
+        sinks.erase(std::remove(sinks.begin(), sinks.end(), m_sink), sinks.end());
+    }
+    LogCapture(const LogCapture&) = delete;
+    LogCapture& operator=(const LogCapture&) = delete;
+    int Count(const std::string& text) {
+        m_sink->flush();
+        std::istringstream lines(m_lines.str());
+        int count = 0;
+        for (std::string line; std::getline(lines, line);)
+            if (line.find(text) != std::string::npos)
+                ++count;
+        return count;
+    }
+
+  private:
+    std::ostringstream m_lines; // before the sink, which writes into it
+    std::shared_ptr<spdlog::sinks::ostream_sink_mt> m_sink;
+};
+
 // How many pixels differ by more than `levels` in any channel.
 int Differing(const std::vector<BRITE::Color>& a, const std::vector<BRITE::Color>& b, int levels) {
     if (a.size() != b.size())
@@ -1552,8 +1583,8 @@ TEST_F(SkeletalAnimationTest, ARefusalBesideShadowsAloneKeepsTheOtherPassesOnThe
 // reflection is read back (ReadLastPlanarReflection) and compared with the same pass of plain models of each posed
 // geometry, within 2 levels: on this backend and on one that skins on the CPU (whose cache had the same flaw).
 //
-// Mutation: the mirrored list drawn under the pass's own serial (no bump before it) -> the mirrored list's draw 0 takes
-// the depth pass's pose for command 0: the reflected slide shows the turn, red on both backends.
+// Mutation: the mirrored list drawn under the pass's own list serial (no bump before it) -> the mirrored list's draw 0
+// takes the depth pass's pose for command 0: the reflected slide shows the turn, red on both backends.
 TEST_F(SkeletalAnimationTest, AReflectionsDrawsKeepTheirOwnPosesBesideTheShadows) {
     BRITE::ModelPose turned = MovedAndTurned();
     turned.Bones[0].Translation = {0.0f, 0.5f, 0.0f};
@@ -1627,6 +1658,107 @@ TEST_F(SkeletalAnimationTest, AReflectionsDrawsKeepTheirOwnPosesBesideTheShadows
         for (const BRITE::ModelHandle still : stills)
             backend->UnloadModel(still);
     }
+}
+
+// A REFUSAL OF THE DEPTH SHADER'S SKINNED VARIANT ALONE costs the shadows alone: on a device that compiles the lit
+// shader's skinned variants but refuses the depth shader's, a posed caster's shadow is skinned on the CPU -- once, for
+// both cascades -- and its lit draw, putting the bound geometry back first, is still skinned on the GPU. On the pass
+// that finds the refusal and on the next alike: the turned tip's shadow (worked above, TIP_SHADOW_X/Y) is there, and
+// the picture is this backend's within 2 levels (the tolerance of AShadowSkinnedOnTheGpuIsTheShadowTheCpuSkinnerCasts:
+// the same triangles from two float evaluations of the same sums).
+//
+// Mutation: the depth shader's refusal taken as the device refusing skinning (m_gpuSkinningRefused set) -> the lit
+// draw skinned on the CPU too, red.
+TEST_F(SkeletalAnimationTest, ARefusedSkinnedDepthShaderCostsTheShadowsAlone) {
+    const BRITE::ModelHandle arm = Arm();
+    const BRITE::ModelHandle wall = LoadWall(m_backend);
+    m_models.push_back(wall);
+    RaylibRenderBackend refusing;
+    refusing.RefuseSkinnedDepthForTest();
+    const BRITE::ModelHandle refusingArm =
+        refusing.LoadModel(WriteSkinnedGltf(m_folder, "arm_depth_refused", ArmJoints(), ArmClips()).c_str());
+    ASSERT_NE(refusingArm, BRITE::NullModelHandle);
+    const BRITE::ModelHandle refusingWall = LoadWall(refusing);
+
+    const std::vector<BRITE::Color> expected =
+        ShadowedPicture(m_backend, wall, {Caster(arm, 0.0f, MovedAndTurned())}, 2);
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedShadowDraws(), 2);
+    const std::vector<BRITE::Color> rest = ShadowedPicture(refusing, refusingWall, {Caster(refusingArm, 0.0f)}, 2);
+    for (int pass = 0; pass < 2; ++pass) {
+        const std::vector<BRITE::Color> shadowed =
+            ShadowedPicture(refusing, refusingWall, {Caster(refusingArm, 0.0f, MovedAndTurned())}, 2);
+        EXPECT_EQ(refusing.LastPassGpuSkinnedShadowDraws(), 0) << "pass " << pass << ": its shadow on the CPU";
+        EXPECT_EQ(refusing.LastPassGpuSkinnedDraws(), 1) << "pass " << pass << ": its lit draw on the GPU";
+        EXPECT_EQ(refusing.LastPassCpuSkinnings(), 1) << "pass " << pass << ": once, for both cascades";
+        EXPECT_LT(RedAt(shadowed, TIP_SHADOW_X, TIP_SHADOW_Y) + 30, RedAt(rest, TIP_SHADOW_X, TIP_SHADOW_Y))
+            << "pass " << pass << ": the turned tip's shadow";
+        EXPECT_LE(LargestDifference(shadowed, expected), 2) << "pass " << pass;
+    }
+    EXPECT_TRUE(refusing.ModelSkinsOnGpu(refusingArm));
+    refusing.UnloadModel(refusingArm);
+    refusing.UnloadModel(refusingWall);
+}
+
+// A REFUSAL BESIDE SHADOWS, ONCE KNOWN, SENDS THEIR SHADOWS TO THE CPU TOO. On a device that refuses the lit shader's
+// skinned variant beside shadows (ARefusalBesideShadowsAloneKeepsTheOtherPassesOnTheGpu), the pass that finds the
+// refusal has skinned its caster's shadow on the GPU already (two draws) and its lit draw on the CPU. From the next
+// pass with the same shadows on, the lit draw is known to go to the CPU, so the shadow goes there with it: no bones
+// worked out, no GPU draw, one CPU pose kept for the depth pass and the lit draw -- not a pose, then the buffers put
+// back at rest for bones, then a pose again. The picture stays this backend's within 2 levels. Shadows the device has
+// not yet refused (three cascades rather than two) still try the GPU for their shadow: three draws.
+//
+// Mutations: the depth pass ignoring the known refusal -> two GPU shadow draws on the second pass, red; the lit draw
+// ignoring it (bones worked out, the buffers put back at rest, then posed again on the CPU) -> two CPU skinnings, red.
+TEST_F(SkeletalAnimationTest, AKnownRefusalBesideShadowsSkinsTheirShadowsOnTheCpuToo) {
+    const BRITE::ModelHandle arm = Arm();
+    const BRITE::ModelHandle wall = LoadWall(m_backend);
+    m_models.push_back(wall);
+    RaylibRenderBackend refusing;
+    refusing.RefuseShadowedGpuSkinningForTest();
+    const BRITE::ModelHandle refusingArm =
+        refusing.LoadModel(WriteSkinnedGltf(m_folder, "arm_shadow_refused", ArmJoints(), ArmClips()).c_str());
+    ASSERT_NE(refusingArm, BRITE::NullModelHandle);
+    const BRITE::ModelHandle refusingWall = LoadWall(refusing);
+
+    const std::vector<BRITE::Color> expected =
+        ShadowedPicture(m_backend, wall, {Caster(arm, 0.0f, MovedAndTurned())}, 2);
+    ShadowedPicture(refusing, refusingWall, {Caster(refusingArm, 0.0f, MovedAndTurned())}, 2);
+    EXPECT_EQ(refusing.LastPassGpuSkinnedShadowDraws(), 2) << "the pass that finds the refusal";
+    EXPECT_EQ(refusing.LastPassGpuSkinnedDraws(), 0);
+    EXPECT_EQ(refusing.LastPassCpuSkinnings(), 1);
+
+    const std::vector<BRITE::Color> known =
+        ShadowedPicture(refusing, refusingWall, {Caster(refusingArm, 0.0f, MovedAndTurned())}, 2);
+    EXPECT_EQ(refusing.LastPassGpuSkinnedShadowDraws(), 0) << "known: the shadow on the CPU with the lit draw";
+    EXPECT_EQ(refusing.LastPassGpuSkinnedDraws(), 0);
+    EXPECT_EQ(refusing.LastPassCpuSkinnings(), 1) << "one pose for the depth pass and the lit draw";
+    EXPECT_LE(LargestDifference(known, expected), 2);
+
+    ShadowedPicture(refusing, refusingWall, {Caster(refusingArm, 0.0f, MovedAndTurned())}, 3, {8.0f, 12.0f});
+    EXPECT_EQ(refusing.LastPassGpuSkinnedShadowDraws(), 3) << "three cascades: not refused yet, tried on the GPU";
+    EXPECT_EQ(refusing.LastPassGpuSkinnedDraws(), 0);
+    refusing.UnloadModel(refusingArm);
+    refusing.UnloadModel(refusingWall);
+}
+
+// A REFUSAL OF THE SKINNING ITSELF IS LOGGED ONCE, though a shadowed pass finds it by asking for the skinned variant
+// with shadows, which asks for the one without them in turn: the line is said by the one without, not again by the
+// one with, nor by any later pass.
+// Mutation: the variant with shadows saying it as well -> two lines, red.
+TEST_F(SkeletalAnimationTest, ARefusalOfTheSkinningIsLoggedOnce) {
+    RaylibRenderBackend cpu;
+    cpu.RefuseGpuSkinningForTest();
+    const BRITE::ModelHandle onCpu =
+        cpu.LoadModel(WriteSkinnedGltf(m_folder, "arm_logged", ArmJoints(), ArmClips()).c_str());
+    ASSERT_NE(onCpu, BRITE::NullModelHandle);
+    const BRITE::ModelHandle cpuWall = LoadWall(cpu);
+    LogCapture log;
+    for (int pass = 0; pass < 2; ++pass)
+        ShadowedPicture(cpu, cpuWall, {Caster(onCpu, 0.0f, MovedAndTurned())}, 2);
+    EXPECT_FALSE(cpu.ModelSkinsOnGpu(onCpu));
+    EXPECT_EQ(log.Count("the lit shader's skinned variant was refused"), 1);
+    cpu.UnloadModel(onCpu);
+    cpu.UnloadModel(cpuWall);
 }
 
 // ---------------------------------------------------------------------------

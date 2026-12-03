@@ -248,6 +248,11 @@ class RaylibRenderBackend : public IRenderBackend {
     void RefuseSkinnedVelocityForTest() {
         m_refuseSkinnedVelocityForTest = true;
     }
+    // For tests: the depth shader's skinned variant alone fails to compile from now on; the lit and velocity shaders'
+    // still compile. Before the first pass with a posed caster.
+    void RefuseSkinnedDepthForTest() {
+        m_refuseSkinnedDepthForTest = true;
+    }
     // Whether the lit shader's skinned variant (without shadows) has a uniform of this name; and the depth shader's
     // skinned variant (shadow_depth.vs). For tests.
     bool SkinnedVariantHasUniform(const char* uniformName);
@@ -431,6 +436,12 @@ class RaylibRenderBackend : public IRenderBackend {
     int m_shadowDepthSkinnedBoneRows = -1;
     // Compiles it on first use; whether it can be drawn with.
     bool EnsureSkinnedDepthShader();
+    // The shadow features (ShadowVariantKey, HDR and reflections left out as above) beside which the device refused the
+    // lit shader's skinned variant while compiling it without them: a pass with these shadows skins its posed draws on
+    // the CPU, its casters' shadows too -- one CPU pose a draw, kept for both -- rather than work out bones for a
+    // depth pass and then put the buffers back at rest for a lit draw that is skinned on the CPU anyway.
+    std::vector<int> m_skinnedShadowVariantsRefused;
+    bool SkinnedBesideShadowsRefused(int cascades, int filter) const;
     struct MeshSphere {
         BRITE::Vector3 centre;
         float radius;
@@ -550,16 +561,21 @@ class RaylibRenderBackend : public IRenderBackend {
     bool m_refuseGpuSkinningForTest = false;
     bool m_refuseShadowedGpuSkinningForTest = false;
     bool m_refuseSkinnedVelocityForTest = false;
+    bool m_refuseSkinnedDepthForTest = false;
     // The device refused the lit shader's skinned variant: every posed draw from then on is skinned on the CPU.
     bool m_gpuSkinningRefused = false;
     int m_gpuSkinnedDraws = 0;
     int m_gpuSkinnedShadowDraws = 0;
     int m_gpuSkinnedVelocityDraws = 0;
     int m_cpuSkinnings = 0;
-    // Counts the passes submitted, so a pose a draw left is never taken for one of a later pass -- and each list of
-    // draws within a pass: a planar reflection draws its own list, whose command indices are not the pass's, under a
-    // serial of its own, and the pass's own draws under another after it (RenderPlanarReflection).
+    // Counts the passes submitted, one a pass: the clock that stamps the render targets a pass draws into, by which
+    // those no pass has drawn into for PostChain::IdlePasses passes are freed.
     std::uint64_t m_passSerial = 0;
+    // Counts the lists of draws, for the pose caches (PoseForDraw, PoseBonesForDraw), which know a draw by this and its
+    // command's index: one a pass, so a pose a draw left is never taken for one of a later pass -- and one more for
+    // each list within a pass whose indices are not the pass's: a planar reflection draws its own list under a serial
+    // of its own, and the pass's own draws under another after it (RenderPlanarReflection).
+    std::uint64_t m_drawListSerial = 0;
     // Appends the clips of a glTF file to a skinned model's; -1, and nothing added, when it cannot.
     int AddClips(BRITE::ModelHandle model, const char* fileName);
 };

@@ -372,7 +372,7 @@ TEST_F(ReflectionBlurPass, ADeviceThatCannotMakeItsTargetDrawsTheSharpReflection
 
 // ITS TARGET IS KEPT WITH THE REFLECTION'S: three blurred passes at one size make one scratch target and hold it; a
 // reflection at a second size holds a second; and once the first size stands idle for longer than the chain's sets
-// may (each planar pass counts two), its scratch is freed with its reflection.
+// may, its scratch is freed with its reflection.
 // Mutation: the scratch not kept, made again on every blur -> 3 made, red.
 TEST_F(ReflectionBlurPass, ItsTargetIsKeptWithTheReflectionsAndFreedWithIt) {
     for (int frame = 0; frame < 3; ++frame) {
