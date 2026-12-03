@@ -648,7 +648,9 @@ bool RaylibRenderBackend::PoseBonesForDraw(BRITE::ModelHandle handle, const BRIT
     // buffers goes back to rest first.
     if (skin.posed)
         PoseModel(handle, BRITE::ModelPose{});
-    // This very draw's bones are worked out already: its earlier meshes, or the planar reflection's draw of it.
+    // This very draw's bones are worked out already: for its earlier meshes, or for its shadow in this pass's depth
+    // pass, which draws the same list of commands under the same serial. (A planar reflection draws a list of its own,
+    // under a serial of its own: RenderPlanarReflection.)
     if (skin.rowsPass == m_passSerial && skin.rowsCommand == command)
         return skin.rowsPosed;
     skin.rowsPass = m_passSerial;
@@ -679,6 +681,12 @@ bool RaylibRenderBackend::SkinnedVariantHasUniform(const char* uniformName) {
     variant.skinned = true;
     EnsurePbrShader(variant);
     return ::GetShaderLocation(*static_cast<::Shader*>(m_shaders[m_pbrShader]), uniformName) >= 0;
+}
+
+bool RaylibRenderBackend::SkinnedDepthVariantHasUniform(const char* uniformName) {
+    if (!EnsureSkinnedDepthShader())
+        return false;
+    return ::GetShaderLocation(*static_cast<::Shader*>(m_shaders[m_shadowDepthSkinnedShader]), uniformName) >= 0;
 }
 
 int RaylibRenderBackend::AddClips(BRITE::ModelHandle handle, const char* fileName) {
@@ -773,6 +781,7 @@ void RaylibRenderBackend::SubmitRenderPass(const BRITE::RenderPass& pass) {
     ++m_passSerial;
     m_modelDrawCalls = 0;
     m_gpuSkinnedDraws = 0;
+    m_gpuSkinnedShadowDraws = 0;
     m_cpuSkinnings = 0;
     // What the last pass blurred is read back only as the last pass's.
     if (m_post)
@@ -1295,9 +1304,9 @@ void RaylibRenderBackend::Draw3D(const BRITE::RenderPass& pass, bool hdr) {
                     useVariant(false, true);
                     onGpu = !ShaderRefused(*static_cast<::Shader*>(m_shaders[m_pbrShader]));
                     if (!onGpu) {
-                        // The device refused the skinned variant (EnsurePbrShader has said so): this draw, and every
-                        // posed draw after it, is skinned on the CPU.
-                        m_gpuSkinningRefused = true;
+                        // The device refused the skinned variant this pass asks for (EnsurePbrShader has said so, and
+                        // whether every posed draw from now on is skinned on the CPU or only those of a pass with these
+                        // shadows): this draw is skinned on the CPU.
                         useVariant(false, false);
                     }
                 }
@@ -1988,6 +1997,11 @@ bool RaylibRenderBackend::RenderPlanarReflection(const BRITE::RenderPass& pass, 
     std::shared_ptr<ShadowFrame> shadows = std::move(m_shadowFrame);
     std::memcpy(m_projection, &projection, sizeof(m_projection));
     m_projectionOverride = true;
+    // The pose caches (PoseForDraw, PoseBonesForDraw) know a draw by the pass serial and its command's index, and the
+    // mirrored list's indices are not the pass's: without the reflecting draws, a command sits at another index. So the
+    // mirrored list is drawn under a serial of its own -- a pose the depth pass worked out for the pass's command i is
+    // never taken for the mirrored list's command i -- and the pass's own draws under another after it.
+    ++m_passSerial;
     Draw3D(mirrored, hdr);
     m_projectionOverride = false;
     m_shadowFrame = std::move(shadows);
@@ -2008,8 +2022,8 @@ bool RaylibRenderBackend::RenderPlanarReflection(const BRITE::RenderPass& pass, 
             }
         }
     }
-    // A skinned draw of the mirrored list may have left its pose in a model's buffers under another command's index:
-    // the pass's own draws are told to pose again.
+    // A skinned draw of the mirrored list may have left its pose in a model's buffers, or its bones, under another
+    // command's index: the pass's own draws are told to pose again.
     ++m_passSerial;
     m_planarThisPass = true;
     return true;
@@ -2362,41 +2376,70 @@ bool RaylibRenderBackend::RenderShadows(const BRITE::RenderPass& pass, int targe
         m_shadowReport.push_back(report);
     }
 
-    // The depth pass, caster by caster with the cascades inside, so each draw is posed once for all its cascades -- and
-    // once more for its own lit draw after, unless that draw is the one posed last (PoseForDraw keeps only the newest
-    // pose): about two poses a skinned draw a pass, not one.
+    // The depth pass, caster by caster with the cascades inside, so each draw is posed once for all its cascades. On
+    // the GPU (GPU SKINNING, RaylibRenderBackend.hpp) a posed caster's bones are worked out once, sent to the depth
+    // shader's skinned variant and drawn into every cascade it reaches, its vertex buffers untouched -- and kept for
+    // its own lit draw when that is the next to ask (PoseBonesForDraw keeps the newest draw's). On the CPU (over the
+    // bone cap, or on a device that refuses the skinned depth shader) its vertices are skinned once for all its
+    // cascades, and again for its own lit draw unless that draw is the one posed last (PoseForDraw keeps only the
+    // newest pose).
     ::rlDrawRenderBatchActive();
     const ::Matrix savedProjection = ::rlGetMatrixProjection();
     const ::Matrix savedModelview = ::rlGetMatrixModelview();
     m_shadowAtlas->Begin();
     const ::Shader& depthShader = *static_cast<::Shader*>(m_shaders[m_shadowDepthShader]);
     // Most casters are drawn the lean way: the mesh's vertex array and one matrix, no material, since only depth is
-    // written. A cut-out is drawn through DrawMesh with its albedo bound, for the alpha test.
-    bool leanReady = false;
+    // written. A cut-out is drawn through DrawMesh with its albedo bound, for the alpha test. A posed skinned mesh
+    // skinned on the GPU is drawn either way by the depth shader's skinned variant, with its draw's bones.
+    unsigned int leanProgram = 0; // the program the lean way left bound, its cut-out off; 0 for none
+    std::size_t bonesSentFor = static_cast<std::size_t>(-1); // the command whose bones the skinned program holds
     const int noCutOut = 0;
     for (std::size_t k = 0; k < casters.size(); ++k) {
         const Caster& caster = casters[k];
         const BRITE::ModelDrawCommand& cmd = pass.ModelCommands[caster.command];
         const ::Model& model = *static_cast<::Model*>(m_models[cmd.Model]);
         bool posed = false;
+        const Skin* gpuSkin = nullptr; // the caster's skin, when its draw is skinned on the GPU
         for (int c = 0; c < cascades; ++c) {
             if (!reaches[k][static_cast<std::size_t>(c)])
                 continue;
             if (!posed) {
-                PoseForDraw(cmd.Model, cmd.Pose, caster.command); // the pose the draw itself takes, kept for it
                 posed = true;
+                // The pose the draw itself takes: its bones for the skinned depth shader, or, on the CPU, its vertices
+                // -- kept for its lit draw either way.
+                if (caster.skinned && ModelSkinsOnGpu(cmd.Model) && EnsureSkinnedDepthShader() &&
+                    PoseBonesForDraw(cmd.Model, cmd.Pose, caster.command))
+                    gpuSkin = m_skins[cmd.Model].get();
+                if (gpuSkin == nullptr)
+                    PoseForDraw(cmd.Model, cmd.Pose, caster.command);
+            }
+            const bool skinnedMesh =
+                gpuSkin != nullptr && gpuSkin->boneBuffers[static_cast<std::size_t>(caster.mesh)].first != 0;
+            const ::Shader& shader =
+                skinnedMesh ? *static_cast<::Shader*>(m_shaders[m_shadowDepthSkinnedShader]) : depthShader;
+            if (skinnedMesh) {
+                ++m_gpuSkinnedShadowDraws;
+                if (bonesSentFor != caster.command) {
+                    // The draw's bones, into the skinned program, which keeps them for its every mesh and cascade.
+                    ::rlEnableShader(shader.id);
+                    ::rlSetUniform(m_shadowDepthSkinnedBoneRows, gpuSkin->rows.data(), RL_SHADER_UNIFORM_VEC4,
+                                   static_cast<int>(gpuSkin->rows.size() / 4));
+                    bonesSentFor = caster.command;
+                    leanProgram = 0;
+                }
             }
             const ::Matrix& projection = projections[static_cast<std::size_t>(c)];
             m_shadowAtlas->Tile(c % tilesAcross, c / tilesAcross, mapSize);
             const ::Mesh& mesh = model.meshes[caster.mesh];
             if (!caster.cutOut && mesh.vaoId != 0) {
-                if (!leanReady) {
-                    ::rlEnableShader(depthShader.id);
-                    ::rlSetUniform(m_shadowDepthAlphaMask, &noCutOut, RL_SHADER_UNIFORM_INT, 1);
-                    leanReady = true;
+                if (leanProgram != shader.id) {
+                    ::rlEnableShader(shader.id);
+                    ::rlSetUniform(skinnedMesh ? m_shadowDepthSkinnedAlphaMask : m_shadowDepthAlphaMask, &noCutOut,
+                                   RL_SHADER_UNIFORM_INT, 1);
+                    leanProgram = shader.id;
                 }
                 // As DrawMesh composes it: the model's transform, then the view, then the projection.
-                ::rlSetUniformMatrix(depthShader.locs[SHADER_LOC_MATRIX_MVP],
+                ::rlSetUniformMatrix(shader.locs[SHADER_LOC_MATRIX_MVP],
                                      ::MatrixMultiply(::MatrixMultiply(caster.transform, lightView), projection));
                 ::rlEnableVertexArray(mesh.vaoId);
                 if (mesh.indices != nullptr)
@@ -2406,14 +2449,14 @@ bool RaylibRenderBackend::RenderShadows(const BRITE::RenderPass& pass, int targe
                 ::rlDisableVertexArray();
                 continue;
             }
-            leanReady = false; // DrawMesh leaves no program bound
+            leanProgram = 0; // DrawMesh leaves no program bound
             ::rlSetMatrixProjection(projection);
             ::rlSetMatrixModelview(lightView);
             ::MaterialMap maps[MATERIAL_MAPS_PER_MATERIAL];
             std::memcpy(maps, model.materials[caster.slot].maps, sizeof(maps));
             ::Material material = model.materials[caster.slot];
             material.maps = maps;
-            material.shader = depthShader;
+            material.shader = shader;
             // A cut-out casts what it cuts: the draw's albedo map or the model's own, and its colour's alpha.
             if (cmd.Material.AlbedoMap != BRITE::NullTextureHandle) {
                 auto texture = m_textures.find(cmd.Material.AlbedoMap);
@@ -2424,12 +2467,14 @@ bool RaylibRenderBackend::RenderShadows(const BRITE::RenderPass& pass, int targe
             maps[MATERIAL_MAP_DIFFUSE].color.a =
                 static_cast<unsigned char>((static_cast<int>(own.a) * cmd.Material.AlbedoTint.a) / 255);
             const int cutOut = caster.cutOut ? 1 : 0;
-            ::SetShaderValue(depthShader, m_shadowDepthAlphaMask, &cutOut, SHADER_UNIFORM_INT);
-            ::SetShaderValue(depthShader, m_shadowDepthAlphaCutoff, &caster.cutoff, SHADER_UNIFORM_FLOAT);
+            ::SetShaderValue(shader, skinnedMesh ? m_shadowDepthSkinnedAlphaMask : m_shadowDepthAlphaMask, &cutOut,
+                             SHADER_UNIFORM_INT);
+            ::SetShaderValue(shader, skinnedMesh ? m_shadowDepthSkinnedAlphaCutoff : m_shadowDepthAlphaCutoff,
+                             &caster.cutoff, SHADER_UNIFORM_FLOAT);
             ::DrawMesh(mesh, material, caster.transform);
         }
     }
-    if (leanReady)
+    if (leanProgram != 0 || bonesSentFor != static_cast<std::size_t>(-1))
         ::rlDisableShader();
 
     // The instanced casters: for each mesh and cascade, the copies that reach it, in one draw. A cut-out's albedo map
@@ -2493,6 +2538,26 @@ bool RaylibRenderBackend::RenderShadows(const BRITE::RenderPass& pass, int targe
     return true;
 }
 
+bool RaylibRenderBackend::EnsureSkinnedDepthShader() {
+    if (m_shadowDepthSkinnedShader == BRITE::NullShaderHandle) {
+        std::string vertex = EmbeddedShaders::SHADOW_DEPTH_VERTEX;
+        vertex.insert(vertex.find('\n') + 1, "#define BRITE_SKINNED 1\n");
+        if (m_refuseGpuSkinningForTest)
+            vertex.insert(vertex.find('\n') + 1, "#error refused for a test\n");
+        m_shadowDepthSkinnedShader = LoadShaderFromMemory(vertex.c_str(), EmbeddedShaders::SHADOW_DEPTH_FRAGMENT);
+        ::Shader* skinned = static_cast<::Shader*>(m_shaders[m_shadowDepthSkinnedShader]);
+        m_shadowDepthSkinnedAlphaMask = ::GetShaderLocation(*skinned, "alphaMask");
+        m_shadowDepthSkinnedAlphaCutoff = ::GetShaderLocation(*skinned, "alphaCutoff");
+        m_shadowDepthSkinnedBoneRows = ::GetShaderLocation(*skinned, "boneRows");
+        if (ShaderRefused(*skinned))
+            spdlog::error("BRITE: the shadow depth shader's skinned variant was refused; posed skinned casters are "
+                          "skinned on the CPU for their shadows");
+    }
+    // Refused, it costs the depth pass alone: a posed caster's shadow is skinned on the CPU, as before, and its lit
+    // draw is still skinned on the GPU (putting the bound geometry back first).
+    return !ShaderRefused(*static_cast<::Shader*>(m_shaders[m_shadowDepthSkinnedShader]));
+}
+
 // ---------------------------------------------------------------------------
 // The PBR shader: compiled from the embedded source on first use
 // ---------------------------------------------------------------------------
@@ -2524,14 +2589,36 @@ void RaylibRenderBackend::EnsurePbrShader(const PbrVariant& variant) {
         vertex.insert(vertex.find('\n') + 1, "#error refused for a test\n");
     if (m_refuseGpuSkinningForTest && variant.skinned)
         vertex.insert(vertex.find('\n') + 1, "#error refused for a test\n");
+    if (m_refuseShadowedGpuSkinningForTest && variant.skinned && variant.shadowCascades > 0)
+        vertex.insert(vertex.find('\n') + 1, "#error refused for a test\n");
     m_pbrShader = LoadShaderFromMemory(vertex.c_str(), fragment.c_str());
     m_pbrLocs = {};
     ::Shader* shader = static_cast<::Shader*>(m_shaders[m_pbrShader]);
     if (ShaderRefused(*shader) && variant.skinned) {
-        // The skinned variant refused, with or without shadows: a posed draw is skinned on the CPU instead
-        // (Draw3D), which keeps every feature the pass asked for -- not drawn here without its shadows.
-        spdlog::error("BRITE: the lit shader's skinned variant was refused; posed skinned models are skinned on the "
-                      "CPU");
+        // The skinned variant refused: a posed draw of a pass that asks for it is skinned on the CPU instead (Draw3D),
+        // which keeps every feature the pass asked for -- not drawn here without its shadows. Whether the device
+        // refuses the skinning or only the skinning beside these shadows, the same features without the shadows say,
+        // as they do for the unskinned variant: only a refusal of the skinning itself skins every posed draw on the CPU
+        // from now on; else a pass without these shadows still skins on the GPU.
+        const BRITE::ShaderHandle refused = m_pbrShader;
+        bool skinRefused = true;
+        if (variant.shadowCascades > 0) {
+            PbrVariant without = variant;
+            without.shadowCascades = 0;
+            EnsurePbrShader(without);
+            skinRefused = ShaderRefused(*static_cast<::Shader*>(m_shaders[m_pbrShader]));
+            m_pbrShader = refused;
+            m_pbrLocs = {};
+        }
+        if (skinRefused) {
+            m_gpuSkinningRefused = true;
+            spdlog::error("BRITE: the lit shader's skinned variant was refused; posed skinned models are skinned on "
+                          "the CPU");
+        } else {
+            spdlog::error("BRITE: the lit shader's skinned variant with {} shadow cascades was refused; posed skinned "
+                          "models are skinned on the CPU in a pass with these shadows",
+                          variant.shadowCascades);
+        }
         m_pbrVariants[key] = {m_pbrShader, m_pbrLocs};
         return;
     }

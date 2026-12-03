@@ -302,11 +302,11 @@ turn a name into the index a pose uses. A draw poses the model with `ModelDrawCo
 {b, secondsB}, weight)` for two blended (0 is clip A alone, 1 is clip B), or `FromBones(...)` for a pose from code, one
 transform a bone relative to its parent. Times are the caller's, never the wall clock, and are held to the clip's ends;
 a draw with no pose draws the model as it was bound, and a model with no skin ignores a pose. A posed draw is skinned in
-the lit shader -- its bones posed on the CPU, its vertices moved on the GPU -- so it costs bones rather than vertices, and
-two draws of one model in one pass each show their own pose. A model with more than `MostGpuSkinBones` (64) bones, and
-every posed draw on a device that refuses the skinned shader, is skinned on the CPU instead, vertices times posed draws a
-pass; so are the sun shadows' casters and motion blur's velocity draw for now. `ReadPosedModelMeshes` reads the posed
-geometry back.
+the lit shader, and its shadow in the sun shadows' depth shader in every cascade -- its bones posed on the CPU, its
+vertices moved on the GPU -- so it costs bones rather than vertices, and two draws of one model in one pass each show,
+and cast, their own pose. A model with more than `MostGpuSkinBones` (64) bones, and every posed draw on a device that
+refuses the skinned shaders, is skinned on the CPU instead, vertices times posed draws a pass; so is motion blur's
+velocity draw for now. `ReadPosedModelMeshes` reads the posed geometry back.
 
 **`TickFraction()`.** A frame that falls between two ticks draws the same state as the last, so what moves at one tick a
 step moves in steps. `Application::TickFraction()` is how far the clock has advanced into the next tick, in `[0, 1)`,

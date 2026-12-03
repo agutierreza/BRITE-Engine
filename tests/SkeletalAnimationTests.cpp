@@ -34,10 +34,10 @@
 // raylib whose sampler, at exactly the last keyframe's time, falls back to the channel's first interval: with one
 // interval, that interval is the last.)
 //
-// A posed draw is skinned in the lit shader (GPU SKINNING, RaylibRenderBackend.hpp), so every case that draws a posed
-// arm and reads its pixels proves the shader's skinning against geometry worked by hand; the read-back
-// (ReadPosedModelMeshes) and the sun shadows' depth pass still skin on the CPU. The cases at the end hold the two
-// skinners to each other, and the bone cap.
+// A posed draw is skinned in the lit shader and in the sun shadows' depth pass (GPU SKINNING, RaylibRenderBackend.hpp),
+// so every case that draws a posed arm and reads its pixels proves the shaders' skinning against geometry worked by
+// hand; the read-back (ReadPosedModelMeshes) still skins on the CPU. The cases at the end hold the two skinners to each
+// other, in the lit draw and in every cascade of the shadows, and the bone cap.
 //
 // Beside each case is the mutation that turns it red, and each was run once.
 
@@ -58,6 +58,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1106,7 +1107,8 @@ TEST_F(SkeletalAnimationTest, APoseOnTheGpuDoesNotLeakIntoTheNextDraw) {
 // the skinned variant has the bone array at all.
 //
 // Mutation: the unskinned program not put back after a skinned draw -> the square is drawn by the skinned shader, its
-// vertices sent to bone 0 by the attribute default (0, 0, 0, 1): moved or gone.
+// vertices sent to bone 1 by the attribute default (0, 0, 0, 1) -- weight 1 on the fourth, whose index reads 1 --
+// moved or gone.
 TEST_F(SkeletalAnimationTest, AModelWithNoSkinIsDrawnByTheSameProgramAfterASkinnedOne) {
     const BRITE::ModelHandle arm = Arm();
     BRITE::MeshData square;
@@ -1181,4 +1183,448 @@ TEST_F(SkeletalAnimationTest, AModelOverTheBoneCapIsSkinnedOnTheCpu) {
     EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 1) << "65 bones: on the CPU";
     EXPECT_TRUE(Drawn(cpu, 1.0f, 1.75f)) << "65 bones: the slid tip";
     EXPECT_LE(LargestDifference(gpu, cpu), 2) << "the two draw the same arm in the same pose";
+}
+
+// ---------------------------------------------------------------------------
+// GPU SKINNING IN THE SUN SHADOWS' DEPTH PASS (RaylibRenderBackend.hpp): a posed caster skinned in the depth shader of
+// every cascade, as its lit draw is skinned in the lit shader.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// THE SHADOWED PICTURE of the cases below: the picture above (the camera at (0.25, 1, 5), orthographic, 8 units across,
+// column (x + 3.75) x 8 and row (5 - y) x 8), over a white wall in the plane z = -1 facing the camera, lit by a sun
+// travelling (0.5, 0, -1) and an ambient of 0.1, with shadows in `cascades` cascades out to 20 along the view, their
+// edges at `splits` where they fit (ShadowCascades::FarEdges). The view runs along -z from z = 5, so the wall lies 6
+// along it and the arms, at z = 0, 5.
+//
+// A point of an arm at z = 0 throws its shadow along the sun to z = -1, one unit on: (0.5, 0, -1) x 1 -- half a unit
+// to the right. So a caster drawn at x shadows the wall at its own shape moved (0.5, 0): at rest the arm (x -0.5..0.5,
+// y 0..2) shadows x 0..1.
+std::vector<BRITE::Color> ShadowedPicture(RaylibRenderBackend& backend, BRITE::ModelHandle wall,
+                                          const std::vector<BRITE::ModelDrawCommand>& casters, int cascades = 1,
+                                          std::array<float, 2> splits = {0.0f, 0.0f}) {
+    BRITE::Camera3D camera{
+        {0.25f, 1.0f, 5.0f}, {0.25f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, 8.0f, BRITE::CameraProjection::Orthographic};
+    const BRITE::TextureHandle target = backend.LoadRenderTexture(SIZE, SIZE);
+    BRITE::RenderPass pass;
+    pass.TargetFramebuffer = target;
+    pass.ClearColor = {0, 0, 0, 255};
+    pass.Camera3DPtr = &camera;
+    BRITE::Light sun;
+    sun.Type = BRITE::LightType::Directional;
+    sun.Direction = {0.5f, 0.0f, -1.0f};
+    pass.Lights = {sun};
+    pass.AmbientIntensity = 0.1f;
+    pass.Shadows.Enabled = true;
+    pass.Shadows.MapSize = 1024;
+    pass.Shadows.Distance = 20.0f;
+    pass.Shadows.Cascades = cascades;
+    pass.Shadows.Splits[0] = splits[0];
+    pass.Shadows.Splits[1] = splits[1];
+    BRITE::ModelDrawCommand back{};
+    back.Model = wall;
+    back.Rotation = {0, 0, 0, 1};
+    back.Scale = {1, 1, 1};
+    pass.ModelCommands = {back};
+    pass.ModelCommands.insert(pass.ModelCommands.end(), casters.begin(), casters.end());
+    backend.SubmitRenderPass(pass);
+    int width = 0, height = 0;
+    std::vector<BRITE::Color> pixels;
+    EXPECT_TRUE(backend.ReadRenderTexture(target, width, height, pixels));
+    backend.UnloadRenderTexture(target);
+    return pixels;
+}
+
+// The wall: 12 x 10 in the plane z = -1, facing +z.
+BRITE::ModelHandle LoadWall(RaylibRenderBackend& backend) {
+    BRITE::MeshData wallMesh;
+    wallMesh.Positions = {{-6, -4, -1}, {6, -4, -1}, {6, 6, -1}, {-6, 6, -1}};
+    wallMesh.Normals.assign(4, {0, 0, 1});
+    wallMesh.Indices = {0, 1, 2, 0, 2, 3};
+    return backend.LoadModelFromMesh(wallMesh);
+}
+
+// A lit caster at x, seen from both sides, in a pose.
+BRITE::ModelDrawCommand Caster(BRITE::ModelHandle model, float x, BRITE::ModelPose pose = {}) {
+    BRITE::ModelDrawCommand draw{};
+    draw.Model = model;
+    draw.Material.DoubleSided = true;
+    draw.Position = {x, 0.0f, 0.0f};
+    draw.Rotation = {0, 0, 0, 1};
+    draw.Scale = {1, 1, 1};
+    draw.Pose = std::move(pose);
+    return draw;
+}
+
+// The red of the pixel under world (x, y).
+int RedAt(const std::vector<BRITE::Color>& pixels, float x, float y) {
+    const int column = static_cast<int>(std::floor((x + 3.75f) * 8.0f));
+    const int row = static_cast<int>(std::floor((5.0f - y) * 8.0f));
+    return static_cast<int>(pixels.at(static_cast<std::size_t>(row * SIZE + column)).r);
+}
+
+// How many pixels differ by more than `levels` in any channel.
+int Differing(const std::vector<BRITE::Color>& a, const std::vector<BRITE::Color>& b, int levels) {
+    if (a.size() != b.size())
+        return static_cast<int>(std::max(a.size(), b.size()));
+    int differing = 0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        differing += std::abs(a[i].r - b[i].r) > levels || std::abs(a[i].g - b[i].g) > levels ||
+                     std::abs(a[i].b - b[i].b) > levels;
+    return differing;
+}
+
+// THE TURNED TIP'S SHADOW, worked by hand. MovedAndTurned (above) at x = 0 puts the upper square at v5 (0, 0.5),
+// v3 (0.75, 0.75), v2 (1.25, 1.25), v4 (0, 1.5), and the lower at v0 (0.5, 0), v1 (1.5, 0), v2, v3. Moved (0.5, 0)
+// onto the wall, the upper square's shadow is (0.5, 0.5), (1.25, 0.75), (1.75, 1.25), (0.5, 1.5); the lower's
+// (1, 0), (2, 0), (1.75, 1.25), (1.25, 0.75).
+//
+// The pixel at column 42, row 30 -- x 1.5..1.625, y 1.125..1.25, its centre (1.5625, 1.1875) -- read at (1.55, 1.19):
+//   in the upper square's shadow: at x = 1.5625 that shadow runs from its edge (1.25, 0.75)-(1.75, 1.25),
+//     y = 0.75 + (1.5625 - 1.25) = 1.0625, up to its edge (0.5, 1.5)-(1.75, 1.25), y = 1.5 - 0.2 x 1.0625 = 1.2875;
+//     1.1875 lies between, a tenth of a unit (most of a pixel) from either edge;
+//   not under the arm itself: the posed arm's right edge v1-v2 at y = 1.1875 is at x = 1.5 - 0.25 x 0.95 = 1.2625;
+//   not in the lower square's shadow, which at y = 1.1875 starts at x = 1.25 + 0.4375 = 1.6875;
+//   and not in the arm's shadow at rest, which ends at x = 1.
+// So that pixel of the wall is in shadow when the arm is posed, and in the sun when it is at rest. In the sun it takes
+// the ambient and the sun's diffuse term, N.L = (0, 0, 1) . (-0.5, 0, 1) / sqrt(1.25) = 0.894; in shadow the ambient
+// alone.
+constexpr float TIP_SHADOW_X = 1.55f;
+constexpr float TIP_SHADOW_Y = 1.19f;
+
+} // namespace
+
+// A POSED CASTER'S SHADOW FOLLOWS ITS POSE IN EVERY CASCADE, skinned on the GPU. Three cascades; three runs whose
+// splits put the wall, 6 along the view, in each in turn:
+//   splits 8, 12  -> far edges 8, 12, 20: the wall (6) in cascade 0;
+//   splits 3, 12  -> 3, 12, 20: in cascade 1;
+//   splits 2, 4   -> 2, 4, 20: in cascade 2.
+// In each, the arm posed MovedAndTurned shadows the wall at (1.55, 1.19) (worked above) and the arm at rest does not;
+// and the whole picture, shadow and all, is the one a plain model of exactly the posed geometry (read back by the CPU
+// skinner, ReadPosedModelMeshes) draws, within 2 levels in every channel of every pixel. A skinned caster reaches every
+// cascade, so the depth pass draws it into all three -- three draws on the GPU, and no skinning on the CPU at all: the
+// lit draw takes the bones the depth pass worked out (the same draw, the same pass).
+//
+// Mutations: the depth pass left unskinned (posed casters drawn by the plain depth shader from the bound geometry) ->
+// the rest shadow in every run, red; the skinned depth shader used for cascade 0 alone -> the runs with the wall in
+// cascades 1 and 2 red.
+TEST_F(SkeletalAnimationTest, APosedCastersShadowFollowsItsPoseInEveryCascade) {
+    const BRITE::ModelHandle arm = Arm();
+    std::vector<BRITE::MeshData> posed;
+    ASSERT_TRUE(m_backend.ReadPosedModelMeshes(arm, MovedAndTurned(), posed));
+    ASSERT_EQ(posed.size(), 1u);
+    const BRITE::ModelHandle still = m_backend.LoadModelFromMesh(posed[0]);
+    ASSERT_NE(still, BRITE::NullModelHandle);
+    m_models.push_back(still);
+    const BRITE::ModelHandle wall = LoadWall(m_backend);
+    m_models.push_back(wall);
+
+    const std::array<std::pair<std::array<float, 2>, float>, 3> runs = {
+        {{{8.0f, 12.0f}, 8.0f}, {{3.0f, 12.0f}, 3.0f}, {{2.0f, 4.0f}, 2.0f}}};
+    for (int run = 0; run < 3; ++run) {
+        const auto& [splits, firstEdge] = runs[static_cast<std::size_t>(run)];
+        const std::vector<BRITE::Color> rest = ShadowedPicture(m_backend, wall, {Caster(arm, 0.0f)}, 3, splits);
+        const std::vector<BRITE::Color> skinned =
+            ShadowedPicture(m_backend, wall, {Caster(arm, 0.0f, MovedAndTurned())}, 3, splits);
+        const auto& cascades = m_backend.LastShadowCascades();
+        ASSERT_EQ(cascades.size(), 3u);
+        EXPECT_FLOAT_EQ(cascades[0].FarEdge, firstEdge) << "run " << run;
+        EXPECT_EQ(m_backend.LastPassGpuSkinnedShadowDraws(), 3) << "run " << run << ": one draw a cascade";
+        EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 1) << "run " << run;
+        EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0) << "run " << run << ": nothing skinned on the CPU";
+        const std::vector<BRITE::Color> plain = ShadowedPicture(m_backend, wall, {Caster(still, 0.0f)}, 3, splits);
+        EXPECT_LT(RedAt(skinned, TIP_SHADOW_X, TIP_SHADOW_Y) + 30, RedAt(rest, TIP_SHADOW_X, TIP_SHADOW_Y))
+            << "run " << run << ": the turned tip's shadow, where the rest arm throws none";
+        EXPECT_EQ(Differing(skinned, plain, 2), 0) << "run " << run;
+        EXPECT_GT(Differing(skinned, rest, 2), 20) << "run " << run;
+    }
+}
+
+// THE GPU SHADOW IS THE CPU SKINNER'S. The arm drawn by this backend and by one whose device refuses the skinned
+// shaders -- which skins on the CPU, as every posed caster was before -- in two cascades with the wall in the second
+// (split 3: far edges 3, 20), in three poses: moved and turned, a blend of two clips at their own times, one clip.
+//
+// TOLERANCE: 2 levels in any channel of any pixel, as for the lit draw (APosedDrawIsSkinnedOnTheGpuAsTheCpuSkinsIt):
+// the two depth passes rasterise the same triangles whose vertices differ by the rounding of two float evaluations of
+// the same sums, a few parts in a million of a unit, against a shadow map texel of about a hundredth of a unit.
+//
+// Mutation: the bone matrices not sent to the depth shader -> every bone matrix zero, the arm casts from a point: no
+// tip shadow, red.
+TEST_F(SkeletalAnimationTest, AShadowSkinnedOnTheGpuIsTheShadowTheCpuSkinnerCasts) {
+    const BRITE::ModelHandle arm = Arm();
+    const BRITE::ModelHandle wall = LoadWall(m_backend);
+    m_models.push_back(wall);
+    RaylibRenderBackend cpu;
+    cpu.RefuseGpuSkinningForTest();
+    const BRITE::ModelHandle onCpu =
+        cpu.LoadModel(WriteSkinnedGltf(m_folder, "arm_cpu", ArmJoints(), ArmClips()).c_str());
+    ASSERT_NE(onCpu, BRITE::NullModelHandle);
+    const BRITE::ModelHandle cpuWall = LoadWall(cpu);
+    // A first pass, so the refusing device has refused before the passes compared below.
+    Picture({Draw(onCpu, 0.0f, MovedAndTurned())}, {}, &cpu);
+    ASSERT_FALSE(cpu.ModelSkinsOnGpu(onCpu));
+
+    const std::vector<std::pair<const char*, BRITE::ModelPose>> poses = {
+        {"moved and turned", MovedAndTurned()},
+        {"a blend", BRITE::ModelPose::FromBlend({SLIDE, 0.5f}, {LIFT, 0.25f}, 0.25f)},
+        {"one clip", BRITE::ModelPose::FromClip(SLIDE, 1.0f)},
+    };
+    const std::vector<BRITE::Color> rest = ShadowedPicture(m_backend, wall, {Caster(arm, 0.0f)}, 2, {3.0f, 0.0f});
+    for (const auto& [name, pose] : poses) {
+        const std::vector<BRITE::Color> gpuPicture =
+            ShadowedPicture(m_backend, wall, {Caster(arm, 0.0f, pose)}, 2, {3.0f, 0.0f});
+        EXPECT_EQ(m_backend.LastPassGpuSkinnedShadowDraws(), 2) << name << ": skinned on the GPU, both cascades";
+        EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0) << name;
+        const std::vector<BRITE::Color> cpuPicture =
+            ShadowedPicture(cpu, cpuWall, {Caster(onCpu, 0.0f, pose)}, 2, {3.0f, 0.0f});
+        EXPECT_EQ(cpu.LastPassGpuSkinnedShadowDraws(), 0) << name << ": the refusing device skins on the CPU";
+        EXPECT_EQ(cpu.LastPassCpuSkinnings(), 1) << name << ": once, for its shadow and its lit draw";
+        EXPECT_GT(Differing(cpuPicture, rest, 2), 20) << name << ": the pose shows";
+        EXPECT_LE(LargestDifference(gpuPicture, cpuPicture), 2) << name;
+    }
+    cpu.UnloadModel(onCpu);
+    cpu.UnloadModel(cpuWall);
+}
+
+// A CASTER'S POSE STAYS WITH ITS SHADOW: two posed draws of the one arm in one pass each cast the shadow of their own
+// pose, and the next pass's draw casts its own and not the last pass's. Each is compared with plain models of exactly
+// its posed geometry (ReadPosedModelMeshes) drawn the same way, within 2 levels in every pixel.
+//
+//   draw 1 at x = -2, MovedAndTurned: the arm (worked above, at x = 0 over x 0..1.5) over x -2..-0.5, its shadow
+//   -1.5..0; draw 2 at x = 1.5, "slide" at 1 s: tip moved (1, 0), the arm over x 1..3 (v0 -0.5 + 1.5, v4 0.5 + 1 +
+//   1.5), its shadow 1.5..3.5. The two shadows lie apart, and neither arm stands in the other's.
+//
+// Mutation: the bones sent to the depth shader once a pass, for its first posed caster (not again for another draw)
+// -> draw 2 casts draw 1's pose, red.
+TEST_F(SkeletalAnimationTest, AShadowsPoseDoesNotLeakIntoTheNextCaster) {
+    const BRITE::ModelHandle arm = Arm();
+    const BRITE::ModelPose slide = BRITE::ModelPose::FromClip(SLIDE, 1.0f);
+    auto stillOf = [&](const BRITE::ModelPose& pose) {
+        std::vector<BRITE::MeshData> posed;
+        EXPECT_TRUE(m_backend.ReadPosedModelMeshes(arm, pose, posed));
+        const BRITE::ModelHandle still = m_backend.LoadModelFromMesh(posed.at(0));
+        m_models.push_back(still);
+        return still;
+    };
+    const BRITE::ModelHandle stillTurned = stillOf(MovedAndTurned());
+    const BRITE::ModelHandle stillSlid = stillOf(slide);
+    const BRITE::ModelHandle wall = LoadWall(m_backend);
+    m_models.push_back(wall);
+
+    const std::vector<BRITE::Color> samePass =
+        ShadowedPicture(m_backend, wall, {Caster(arm, -2.0f, MovedAndTurned()), Caster(arm, 1.5f, slide)}, 2);
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedShadowDraws(), 4) << "two casters, two cascades";
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0);
+    const std::vector<BRITE::Color> samePassPlain =
+        ShadowedPicture(m_backend, wall, {Caster(stillTurned, -2.0f), Caster(stillSlid, 1.5f)}, 2);
+    EXPECT_EQ(Differing(samePass, samePassPlain, 2), 0) << "each draw casts its own pose";
+
+    const std::vector<BRITE::Color> nextPass = ShadowedPicture(m_backend, wall, {Caster(arm, 1.5f, slide)}, 2);
+    const std::vector<BRITE::Color> nextPassPlain = ShadowedPicture(m_backend, wall, {Caster(stillSlid, 1.5f)}, 2);
+    EXPECT_EQ(Differing(nextPass, nextPassPlain, 2), 0) << "the next pass's caster casts its own pose";
+    const std::vector<BRITE::Color> nextRest = ShadowedPicture(m_backend, wall, {Caster(arm, 1.5f)}, 2);
+    EXPECT_GT(Differing(nextPass, nextRest, 2), 20) << "the slide shows";
+}
+
+// A CASTER WITH NO SKIN casts exactly as before: by the same plain depth program, whatever skinned casters come before
+// it. A square 1 across at x = 2.5 (x 2..3, y 0..1) shadows the wall at x 2.5..3.5 beside itself; drawn alone, and
+// after the arm posed at x = -2.5 (all of it, and its shadow, left of x = 0), the right half of the picture (x from
+// 0.75, columns 36 to 63, as in AModelWithNoSkinIsDrawnByTheSameProgramAfterASkinnedOne) is the same, bit for bit, in
+// two cascades. (The plain program's source is the base's token for token; the skinned variant alone holds the bones.)
+//
+// Mutation: the plain depth program not put back after a skinned caster -> the square is drawn into the map by the
+// skinned one, its vertices sent to bone 1 of the arm's last pose by the attribute default (0, 0, 0, 1): its shadow
+// moves, red.
+TEST_F(SkeletalAnimationTest, ACasterWithNoSkinCastsAsBeforeAfterASkinnedOne) {
+    const BRITE::ModelHandle arm = Arm();
+    BRITE::MeshData square;
+    square.Positions = {{-0.5f, 0.0f, 0.0f}, {0.5f, 0.0f, 0.0f}, {0.5f, 1.0f, 0.0f}, {-0.5f, 1.0f, 0.0f}};
+    square.Normals.assign(4, {0.0f, 0.0f, 1.0f});
+    square.Indices = {0, 1, 2, 0, 2, 3};
+    const BRITE::ModelHandle plain = m_backend.LoadModelFromMesh(square);
+    ASSERT_NE(plain, BRITE::NullModelHandle);
+    m_models.push_back(plain);
+    const BRITE::ModelHandle wall = LoadWall(m_backend);
+    m_models.push_back(wall);
+
+    const std::vector<BRITE::Color> alone = ShadowedPicture(m_backend, wall, {Caster(plain, 2.5f)}, 2);
+    const std::vector<BRITE::Color> after = ShadowedPicture(
+        m_backend, wall, {Caster(arm, -2.5f, BRITE::ModelPose::FromClip(LIFT, 0.5f)), Caster(plain, 2.5f)}, 2);
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedShadowDraws(), 2);
+    EXPECT_LT(RedAt(alone, 3.25f, 0.5f) + 30, RedAt(alone, 3.25f, 1.5f)) << "the square's shadow, below its top";
+    int differing = 0;
+    for (int row = 0; row < SIZE; ++row)
+        for (int column = 36; column < SIZE; ++column) {
+            const BRITE::Color a = alone[static_cast<std::size_t>(row * SIZE + column)];
+            const BRITE::Color b = after[static_cast<std::size_t>(row * SIZE + column)];
+            differing += a.r != b.r || a.g != b.g || a.b != b.b || a.a != b.a;
+        }
+    EXPECT_EQ(differing, 0) << "pixels of the square and its shadow a skinned caster before it changed";
+}
+
+// THE BONE CAP IN THE DEPTH PASS. The depth shader's skinned variant holds the same 64 bones as the lit shader's --
+// boneRows[0] to boneRows[191], no boneRows[192]. The 64-bone arm (ArmBelow, AModelOverTheBoneCapIsSkinnedOnTheCpu)
+// casts its slid tip's shadow skinned on the GPU, one draw a cascade; the 65-bone one is skinned on the CPU -- once,
+// for both its cascades and its lit draw -- and draws the same picture.
+//
+//   "slide" at 1 s moves tip (1, 0): the upper square over x 0..1 at y 1 and 0.5..1.5 at y 2. Its shadow on the wall,
+//   moved (0.5, 0): at y = 1.75 the square spans x 0.375..1.375, its shadow 0.875..1.875 -- so the wall at (1.6, 1.75)
+//   is in the slid tip's shadow, beyond the arm itself, and in the sun under the arm at rest (whose shadow ends at 1).
+//
+// Mutation: the cap not checked (every skin on the GPU) -> the 65-bone model is skinned in the depth shader, whose
+// array has no bone 64: tip's vertices are taken by root, which the slide does not move -- no shadow of the slid tip,
+// and it reads as skinned on the GPU, red.
+TEST_F(SkeletalAnimationTest, ACasterOverTheBoneCapIsSkinnedOnTheCpuForItsShadow) {
+    EXPECT_TRUE(m_backend.SkinnedDepthVariantHasUniform("boneRows[191]")) << "the last row of bone 63";
+    EXPECT_FALSE(m_backend.SkinnedDepthVariantHasUniform("boneRows[192]")) << "there is no bone 64";
+    auto load = [&](const char* name, int fillers) {
+        const BRITE::ModelHandle model =
+            m_backend.LoadModel(WriteSkinnedGltf(m_folder, name, ArmBelow(fillers), SlideOfTip(fillers + 1),
+                                                 static_cast<unsigned char>(fillers))
+                                    .c_str());
+        EXPECT_NE(model, BRITE::NullModelHandle);
+        m_models.push_back(model);
+        return model;
+    };
+    const BRITE::ModelHandle atCap = load("cap64", 62);
+    const BRITE::ModelHandle overCap = load("cap65", 63);
+    const BRITE::ModelHandle wall = LoadWall(m_backend);
+    m_models.push_back(wall);
+
+    const std::vector<BRITE::Color> rest = ShadowedPicture(m_backend, wall, {Caster(atCap, 0.0f)}, 2);
+    const std::vector<BRITE::Color> gpu =
+        ShadowedPicture(m_backend, wall, {Caster(atCap, 0.0f, BRITE::ModelPose::FromClip(0, 1.0f))}, 2);
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedShadowDraws(), 2) << "64 bones: on the GPU, both cascades";
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0);
+    EXPECT_LT(RedAt(gpu, 1.6f, 1.75f) + 30, RedAt(rest, 1.6f, 1.75f)) << "64 bones: the slid tip's shadow";
+
+    const std::vector<BRITE::Color> cpu =
+        ShadowedPicture(m_backend, wall, {Caster(overCap, 0.0f, BRITE::ModelPose::FromClip(0, 1.0f))}, 2);
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedShadowDraws(), 0) << "65 bones: not on the GPU";
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 1) << "65 bones: on the CPU, once";
+    EXPECT_LE(LargestDifference(gpu, cpu), 2) << "the two cast the same shadow";
+}
+
+// A REFUSAL OF THE SKINNING BESIDE SHADOWS ALONE costs only the passes with those shadows: on a device that compiles
+// the lit shader's skinned variant without shadows but refuses it with them, a posed draw in a shadowed pass is skinned
+// on the CPU -- its shadow still on the GPU, its picture the same as this backend's within 2 levels -- and a pass
+// without shadows still skins on the GPU.
+//
+// Mutation: any refusal of the lit shader's skinned variant taken as the device refusing skinning -> the pass without
+// shadows skins on the CPU, red.
+TEST_F(SkeletalAnimationTest, ARefusalBesideShadowsAloneKeepsTheOtherPassesOnTheGpu) {
+    const BRITE::ModelHandle arm = Arm();
+    const BRITE::ModelHandle wall = LoadWall(m_backend);
+    m_models.push_back(wall);
+    RaylibRenderBackend refusing;
+    refusing.RefuseShadowedGpuSkinningForTest();
+    const BRITE::ModelHandle refusingArm =
+        refusing.LoadModel(WriteSkinnedGltf(m_folder, "arm_refusing", ArmJoints(), ArmClips()).c_str());
+    ASSERT_NE(refusingArm, BRITE::NullModelHandle);
+    const BRITE::ModelHandle refusingWall = LoadWall(refusing);
+
+    const std::vector<BRITE::Color> expected =
+        ShadowedPicture(m_backend, wall, {Caster(arm, 0.0f, MovedAndTurned())}, 2);
+    const std::vector<BRITE::Color> shadowed =
+        ShadowedPicture(refusing, refusingWall, {Caster(refusingArm, 0.0f, MovedAndTurned())}, 2);
+    EXPECT_EQ(refusing.LastPassGpuSkinnedDraws(), 0) << "the lit draw beside the shadows: on the CPU";
+    EXPECT_EQ(refusing.LastPassGpuSkinnedShadowDraws(), 2) << "its shadow: on the GPU";
+    EXPECT_LE(LargestDifference(shadowed, expected), 2);
+    EXPECT_TRUE(refusing.ModelSkinsOnGpu(refusingArm)) << "the device skins on the GPU where it can";
+
+    Picture({Draw(refusingArm, 0.0f, MovedAndTurned())}, {}, &refusing);
+    EXPECT_EQ(refusing.LastPassGpuSkinnedDraws(), 1) << "a pass without shadows: on the GPU";
+    EXPECT_EQ(refusing.LastPassCpuSkinnings(), 0);
+    refusing.UnloadModel(refusingArm);
+    refusing.UnloadModel(refusingWall);
+}
+
+// A PLANAR REFLECTION'S DRAWS KEEP THEIR OWN POSES, shadows on. The reflection draws the pass's list without its
+// reflecting draws, so a command sits at another index there; the poses the depth pass worked out are known by the
+// pass's indices, and must never be taken for the mirrored list's.
+//
+// The pass, under a camera at (0, 2, 6) looking at the origin over a plane at y = 0 that reflects (the planar
+// reflection, ReflectionSettings), a sun casting: command 0 the arm turned (MovedAndTurned with root at rest), lit and
+// reflecting -- a planar reader, and the one caster; command 1 the arm slid ("slide" at 1 s), unlit (an unlit draw
+// casts nothing); command 2 the arm lifted ("lift" at 0.5 s), unlit. The mirrored list is commands 1 and 2, at its
+// indices 0 and 1: the depth pass worked out command 0's pose, and the mirrored list's draw 0 is command 1. The
+// reflection is read back (ReadLastPlanarReflection) and compared with the same pass of plain models of each posed
+// geometry, within 2 levels: on this backend and on one that skins on the CPU (whose cache had the same flaw).
+//
+// Mutation: the mirrored list drawn under the pass's own serial (no bump before it) -> the mirrored list's draw 0 takes
+// the depth pass's pose for command 0: the reflected slide shows the turn, red on both backends.
+TEST_F(SkeletalAnimationTest, AReflectionsDrawsKeepTheirOwnPosesBesideTheShadows) {
+    BRITE::ModelPose turned = MovedAndTurned();
+    turned.Bones[0].Translation = {0.0f, 0.5f, 0.0f};
+    const BRITE::ModelPose slide = BRITE::ModelPose::FromClip(SLIDE, 1.0f);
+    const BRITE::ModelPose lift = BRITE::ModelPose::FromClip(LIFT, 0.5f);
+
+    auto reflection = [&](RaylibRenderBackend& backend, const std::array<BRITE::ModelHandle, 3>& models, bool posed) {
+        BRITE::Camera3D camera{{0, 2, 6}, {0, 0, 0}, {0, 1, 0}, 45.0f, BRITE::CameraProjection::Perspective};
+        const BRITE::TextureHandle target = backend.LoadRenderTexture(SIZE, SIZE);
+        BRITE::RenderPass pass;
+        pass.TargetFramebuffer = target;
+        pass.ClearColor = {0, 0, 0, 255};
+        pass.Camera3DPtr = &camera;
+        BRITE::Light sun;
+        sun.Type = BRITE::LightType::Directional;
+        sun.Direction = {0.5f, -1.0f, -1.0f};
+        pass.Lights = {sun};
+        pass.AmbientIntensity = 0.1f;
+        pass.Shadows.Enabled = true;
+        pass.Shadows.MapSize = 512;
+        pass.Shadows.Distance = 20.0f;
+        pass.Reflections.Planar = true;
+        pass.Reflections.PlaneHeight = 0.0f;
+        pass.Reflections.Resolution = 1.0f;
+        BRITE::ModelDrawCommand reader = Caster(models[0], -2.0f, posed ? turned : BRITE::ModelPose{});
+        reader.Position.z = -2.0f;
+        reader.Material.Reflection = BRITE::ReflectionMode::Planar;
+        BRITE::ModelDrawCommand slid = Draw(models[1], 0.0f, posed ? slide : BRITE::ModelPose{});
+        slid.Position.z = -2.0f;
+        BRITE::ModelDrawCommand lifted = Draw(models[2], 1.5f, posed ? lift : BRITE::ModelPose{});
+        lifted.Position.z = -2.0f;
+        pass.ModelCommands = {reader, slid, lifted};
+        backend.SubmitRenderPass(pass);
+        int width = 0, height = 0;
+        std::vector<float> rgba;
+        EXPECT_TRUE(backend.ReadLastPlanarReflection(width, height, rgba));
+        backend.UnloadRenderTexture(target);
+        std::vector<BRITE::Color> pixels(rgba.size() / 4);
+        for (std::size_t i = 0; i < pixels.size(); ++i)
+            pixels[i] = {static_cast<unsigned char>(std::lround(std::clamp(rgba[i * 4 + 0], 0.0f, 1.0f) * 255.0f)),
+                         static_cast<unsigned char>(std::lround(std::clamp(rgba[i * 4 + 1], 0.0f, 1.0f) * 255.0f)),
+                         static_cast<unsigned char>(std::lround(std::clamp(rgba[i * 4 + 2], 0.0f, 1.0f) * 255.0f)),
+                         255};
+        return pixels;
+    };
+
+    RaylibRenderBackend cpu;
+    cpu.RefuseGpuSkinningForTest();
+    for (RaylibRenderBackend* backend : {&m_backend, &cpu}) {
+        const char* which = backend == &m_backend ? "GPU" : "CPU";
+        const BRITE::ModelHandle arm = backend->LoadModel(
+            WriteSkinnedGltf(m_folder, std::string("arm_") + which, ArmJoints(), ArmClips()).c_str());
+        ASSERT_NE(arm, BRITE::NullModelHandle);
+        // A first posed pass, so the device that refuses the skinned shaders has refused before the passes compared.
+        Picture({Draw(arm, 0.0f, slide)}, {}, backend);
+        std::array<BRITE::ModelHandle, 3> stills{};
+        const BRITE::ModelPose poses[3] = {turned, slide, lift};
+        for (int i = 0; i < 3; ++i) {
+            std::vector<BRITE::MeshData> posed;
+            ASSERT_TRUE(backend->ReadPosedModelMeshes(arm, poses[i], posed));
+            stills[static_cast<std::size_t>(i)] = backend->LoadModelFromMesh(posed.at(0));
+        }
+        const std::vector<BRITE::Color> skinned = reflection(*backend, {arm, arm, arm}, true);
+        const std::vector<BRITE::Color> plain = reflection(*backend, stills, false);
+        const std::vector<BRITE::Color> rest = reflection(*backend, {arm, arm, arm}, false);
+        EXPECT_FALSE(backend->LastShadowCascades().empty()) << which << ": the shadows are drawn";
+        EXPECT_GT(Covered(plain), 20) << which << ": the arms are in the reflection";
+        EXPECT_GT(Differing(plain, rest, 2), 10) << which << ": the poses show in the reflection";
+        EXPECT_LE(LargestDifference(skinned, plain), 2) << which << ": each reflected draw in its own pose";
+        backend->UnloadModel(arm);
+        for (const BRITE::ModelHandle still : stills)
+            backend->UnloadModel(still);
+    }
 }
