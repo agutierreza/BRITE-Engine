@@ -34,6 +34,11 @@
 // raylib whose sampler, at exactly the last keyframe's time, falls back to the channel's first interval: with one
 // interval, that interval is the last.)
 //
+// A posed draw is skinned in the lit shader (GPU SKINNING, RaylibRenderBackend.hpp), so every case that draws a posed
+// arm and reads its pixels proves the shader's skinning against geometry worked by hand; the read-back
+// (ReadPosedModelMeshes) and the sun shadows' depth pass still skin on the CPU. The cases at the end hold the two
+// skinners to each other, and the bone cap.
+//
 // Beside each case is the mutation that turns it red, and each was run once.
 
 #include <Backends/MeshData.hpp>
@@ -55,6 +60,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -104,9 +110,11 @@ std::string Floats(const float* values, int count) {
     return out + "]";
 }
 
-// The arm's mesh, bound to joints 0 and 1 as the header says, on any chain of joints.
+// The arm's mesh, bound to joints 0 and 1 as the header says -- or to `firstJoint` and the one after it -- on any chain
+// of joints, every vertex's normal +z or the one given.
 std::string WriteSkinnedGltf(const BRITE::Test::ScratchFolder& folder, const std::string& name,
-                             const std::vector<Joint>& joints, const std::vector<Clip>& clips) {
+                             const std::vector<Joint>& joints, const std::vector<Clip>& clips,
+                             unsigned char firstJoint = 0, BRITE::Vector3 normalOfAll = {0.0f, 0.0f, 1.0f}) {
     std::vector<unsigned char> bin;
     std::string views, accessors;
     int index = 0;
@@ -125,8 +133,10 @@ std::string WriteSkinnedGltf(const BRITE::Test::ScratchFolder& folder, const std
 
     const float positions[6][3] = {{-0.5f, 0, 0}, {0.5f, 0, 0}, {0.5f, 1, 0},
                                    {-0.5f, 1, 0}, {0.5f, 2, 0}, {-0.5f, 2, 0}};
-    const unsigned char jointsOf[6][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 1, 0, 0},
-                                          {0, 1, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}};
+    const unsigned char root = firstJoint;
+    const unsigned char tip = static_cast<unsigned char>(firstJoint + 1);
+    const unsigned char jointsOf[6][4] = {{root, 0, 0, 0},   {root, 0, 0, 0}, {root, tip, 0, 0},
+                                          {root, tip, 0, 0}, {tip, 0, 0, 0},  {tip, 0, 0, 0}};
     const float weightsOf[6][4] = {{1, 0, 0, 0},       {1, 0, 0, 0}, {0.5f, 0.5f, 0, 0},
                                    {0.5f, 0.5f, 0, 0}, {1, 0, 0, 0}, {1, 0, 0, 0}};
     const unsigned short triangles[12] = {0, 1, 2, 0, 2, 3, 3, 2, 4, 3, 4, 5};
@@ -138,9 +148,9 @@ std::string WriteSkinnedGltf(const BRITE::Test::ScratchFolder& folder, const std
     const int position = addView(start, 6, 5126, "VEC3");
     start = bin.size();
     for (int v = 0; v < 6; ++v) {
-        Append(bin, 0.0f);
-        Append(bin, 0.0f);
-        Append(bin, 1.0f);
+        Append(bin, normalOfAll.x);
+        Append(bin, normalOfAll.y);
+        Append(bin, normalOfAll.z);
     }
     const int normal = addView(start, 6, 5126, "VEC3");
     start = bin.size();
@@ -290,22 +300,24 @@ class SkeletalAnimationTest : public ::testing::Test {
     // across, so world x -3.75..4.25 and y -3..5 map onto 64 pixels, 8 a unit: column (x + 3.75) * 8, row (5 - y) * 8
     // from the top. Every draw is unlit white over a black clear.
     std::vector<BRITE::Color> Picture(const std::vector<BRITE::ModelDrawCommand>& draws,
-                                      const std::vector<BRITE::Light>& lights = {}) {
+                                      const std::vector<BRITE::Light>& lights = {},
+                                      RaylibRenderBackend* drawnBy = nullptr) {
+        RaylibRenderBackend& backend = drawnBy != nullptr ? *drawnBy : m_backend;
         BRITE::Camera3D camera{
             {0.25f, 1.0f, 5.0f}, {0.25f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, 8.0f, BRITE::CameraProjection::Orthographic};
-        const BRITE::TextureHandle target = m_backend.LoadRenderTexture(SIZE, SIZE);
+        const BRITE::TextureHandle target = backend.LoadRenderTexture(SIZE, SIZE);
         BRITE::RenderPass pass;
         pass.TargetFramebuffer = target;
         pass.ClearColor = {0, 0, 0, 255};
         pass.Camera3DPtr = &camera;
         pass.ModelCommands = draws;
         pass.Lights = lights;
-        m_backend.SubmitRenderPass(pass);
+        backend.SubmitRenderPass(pass);
         int width = 0, height = 0;
         std::vector<BRITE::Color> pixels;
-        EXPECT_TRUE(m_backend.ReadRenderTexture(target, width, height, pixels));
+        EXPECT_TRUE(backend.ReadRenderTexture(target, width, height, pixels));
         EXPECT_EQ(width * height, SIZE * SIZE);
-        m_backend.UnloadRenderTexture(target);
+        backend.UnloadRenderTexture(target);
         return pixels;
     }
 
@@ -904,4 +916,269 @@ TEST_F(SkeletalAnimationTest, APosedSkinnedModelCastsTheShadowOfItsPose) {
     }
     EXPECT_EQ(differing, 0);
     EXPECT_GT(fromRest, 20);
+}
+
+// ---------------------------------------------------------------------------
+// GPU SKINNING (RaylibRenderBackend.hpp): a posed draw skinned in the lit shader rather than on the CPU.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The largest difference in any channel of any pixel between two pictures, and how many pixels are not the black clear.
+int LargestDifference(const std::vector<BRITE::Color>& a, const std::vector<BRITE::Color>& b) {
+    if (a.size() != b.size())
+        return 256;
+    int largest = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        largest = std::max(largest, std::abs(a[i].r - b[i].r));
+        largest = std::max(largest, std::abs(a[i].g - b[i].g));
+        largest = std::max(largest, std::abs(a[i].b - b[i].b));
+    }
+    return largest;
+}
+int Covered(const std::vector<BRITE::Color>& pixels) {
+    return static_cast<int>(std::count_if(pixels.begin(), pixels.end(),
+                                          [](const BRITE::Color& c) { return c.r > 0 || c.g > 0 || c.b > 0; }));
+}
+
+// A light from the side and the front, travelling (-1, 0, -1): a +z normal receives cos 45 of it, and a normal turned
+// toward +x more, so a pose's normals show in the shading.
+BRITE::Light SideLight() {
+    BRITE::Light light;
+    light.Type = BRITE::LightType::Directional;
+    light.Direction = {-1.0f, 0.0f, -1.0f};
+    return light;
+}
+
+// The arm with `fillers` bones above it: a chain of bones at the model's origin, none moved by any clip, then the arm's
+// root and tip, which the mesh is bound to. The arm draws exactly as the two-bone arm does -- every filler is placed at
+// the origin, unturned, so root is placed at (0, 0.5, 0) and tip at (0, 1, 0) as before -- and "slide" moves tip.
+std::vector<Joint> ArmBelow(int fillers) {
+    std::vector<Joint> joints;
+    for (int f = 0; f < fillers; ++f)
+        joints.push_back({"filler" + std::to_string(f), f - 1, {0.0f, 0.0f, 0.0f}});
+    joints.push_back({"root", fillers - 1, {0.0f, 0.5f, 0.0f}});
+    joints.push_back({"tip", fillers, {0.0f, 0.5f, 0.0f}});
+    return joints;
+}
+std::vector<Clip> SlideOfTip(int tip) {
+    return {{"slide", {{tip, {0.0f, 0.5f, 0.0f}, {1.0f, 0.5f, 0.0f}}}}};
+}
+
+} // namespace
+
+// A posed draw is skinned on the GPU and shades exactly as the CPU skinner's does. The same arm is drawn lit, under a
+// light from the side, by this backend and by one whose device refuses the skinned shader -- which skins on the CPU, as
+// every posed draw was before -- in four poses: moved and turned about z (MovedAndTurned); tip turned 60 degrees about
+// y and stretched to 1.5 along its own x, so its normals turn by the inverse-transpose and not by the turn alone; a
+// blend of two clips at their own times; one clip. The arm's normals here lean toward +x, (0.6, 0, 0.8), so an uneven
+// stretch bends them: tip's stretch S = (1.5, 1, 1) takes the surface's direction (0.6, 0, 0.8) to (0.9, 0, 0.8), and
+// its normal by the inverse-transpose to S^-1 (0.6, 0, 0.8) = (0.4, 0, 0.8) -- 48 degrees from z against 27, which the
+// side light shades apart. (With the +z normals of the other cases a stretch along x or y leaves them where they are,
+// and a skinner that turned normals by the bone's own matrix could not be told from one that does it right.)
+//
+// TOLERANCE: 2 levels in any channel of any pixel. Both draws run one fragment shader over the same triangles; only
+// the vertices differ, by the rounding of two float evaluations of the same sums (the shader's dot products against the
+// CPU skinner's Vector3Transform, an inverse-transpose by cofactors against MatrixInvert), a few parts in a million of
+// a unit at most -- far below a pixel (an eighth of a unit) -- which can move a shaded value by a level, not more.
+//
+// Mutations: the bone matrices not sent to the shader -> every bone matrix is zero, the arm drawn as a point: nothing
+// covered, the pictures differ by 255; the normals turned by the bone's matrix rather than its inverse-transpose ->
+// the turned-and-stretched tip shades differently from the CPU skinner's.
+TEST_F(SkeletalAnimationTest, APosedDrawIsSkinnedOnTheGpuAsTheCpuSkinsIt) {
+    const BRITE::Vector3 leaning = {0.6f, 0.0f, 0.8f};
+    const BRITE::ModelHandle model =
+        m_backend.LoadModel(WriteSkinnedGltf(m_folder, "arm_gpu", ArmJoints(), ArmClips(), 0, leaning).c_str());
+    ASSERT_NE(model, BRITE::NullModelHandle);
+    m_models.push_back(model);
+    EXPECT_TRUE(m_backend.ModelSkinsOnGpu(model));
+    RaylibRenderBackend cpu;
+    cpu.RefuseGpuSkinningForTest();
+    const BRITE::ModelHandle onCpu =
+        cpu.LoadModel(WriteSkinnedGltf(m_folder, "arm_cpu", ArmJoints(), ArmClips(), 0, leaning).c_str());
+    ASSERT_NE(onCpu, BRITE::NullModelHandle);
+
+    BRITE::ModelPose bent = MovedAndTurned();
+    bent.Bones[0].Translation = {0.0f, 0.5f, 0.0f};
+    bent.Bones[1].Rotation = {0.0f, 0.5f, 0.0f, 0.8660254f}; // 60 degrees about +y: (0, sin 30, 0, cos 30)
+    bent.Bones[1].Scale = {1.5f, 1.0f, 1.0f};
+    const std::vector<std::pair<const char*, BRITE::ModelPose>> poses = {
+        {"moved and turned", MovedAndTurned()},
+        {"turned and stretched", bent},
+        {"a blend", BRITE::ModelPose::FromBlend({SLIDE, 0.5f}, {LIFT, 0.25f}, 0.25f)},
+        {"one clip", BRITE::ModelPose::FromClip(LIFT, 0.75f)},
+    };
+    for (const auto& [name, pose] : poses) {
+        BRITE::ModelDrawCommand gpuDraw = Draw(model, 0.0f, pose);
+        gpuDraw.Material.Unlit = false;
+        BRITE::ModelDrawCommand cpuDraw = gpuDraw;
+        cpuDraw.Model = onCpu;
+        const std::vector<BRITE::Color> gpuPicture = Picture({gpuDraw}, {SideLight()});
+        EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 1) << name << ": skinned on the GPU";
+        EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0) << name << ": not on the CPU";
+        const std::vector<BRITE::Color> cpuPicture = Picture({cpuDraw}, {SideLight()}, &cpu);
+        EXPECT_EQ(cpu.LastPassGpuSkinnedDraws(), 0) << name << ": the refusing device skins on the CPU";
+        EXPECT_EQ(cpu.LastPassCpuSkinnings(), 1) << name;
+        // The arm's two unit squares cover 2 x 64 = 128 pixels at 8 a unit, less what a pose turns edge-on.
+        EXPECT_GT(Covered(cpuPicture), 60) << name << ": the CPU skinner's arm is drawn";
+        EXPECT_LE(LargestDifference(gpuPicture, cpuPicture), 2) << name;
+    }
+    EXPECT_FALSE(cpu.ModelSkinsOnGpu(onCpu)) << "a refused skinned shader skins every model on the CPU from then on";
+    cpu.UnloadModel(onCpu);
+}
+
+// A draw at rest -- no pose, or a pose the model cannot take -- is not skinned at all: it is drawn by the shader every
+// unskinned model is drawn with, from the bound geometry, as before GPU skinning existed. And the rest AS a pose (each
+// bone's rest transform from code) is skinned by the identity: each bone's matrix takes its rest placement to itself,
+// so every vertex stays where it is written, and the draw matches the unskinned one within the tolerance above.
+//
+// Mutation: a draw at rest skinned with the last pose's bones (the rest taken as posed) -> the rest draw after the
+// slide shows the slide.
+TEST_F(SkeletalAnimationTest, ARestDrawOfASkinnedModelIsTheUnskinnedDraw) {
+    const BRITE::ModelHandle model = Arm();
+    BRITE::ModelSkeleton skeleton;
+    ASSERT_TRUE(m_backend.ReadModelSkeleton(model, skeleton));
+    std::vector<BRITE::BoneTransform> rest;
+    for (const BRITE::SkeletonBone& bone : skeleton.Bones)
+        rest.push_back(bone.Rest);
+    // The bound geometry, as a model with no skin.
+    std::vector<BRITE::MeshData> bound;
+    ASSERT_TRUE(m_backend.ReadModelMeshes(model, bound));
+    ASSERT_EQ(bound.size(), 1u);
+    const BRITE::ModelHandle plain = m_backend.LoadModelFromMesh(bound[0]);
+    ASSERT_NE(plain, BRITE::NullModelHandle);
+    m_models.push_back(plain);
+
+    auto lit = [&](BRITE::ModelHandle drawn, BRITE::ModelPose pose) {
+        BRITE::ModelDrawCommand draw = Draw(drawn, 0.0f, std::move(pose));
+        draw.Material.Unlit = false;
+        return Picture({draw}, {SideLight()});
+    };
+    const std::vector<BRITE::Color> unskinned = lit(plain, {});
+    EXPECT_GT(Covered(unskinned), 100) << "two unit squares at 8 pixels a unit: 128 pixels";
+
+    Picture({Draw(model, 0.0f, BRITE::ModelPose::FromClip(SLIDE, 1.0f))}); // a pose left behind
+    const std::vector<BRITE::Color> atRest = lit(model, {});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 0) << "no pose: not skinned";
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0);
+    EXPECT_LE(LargestDifference(atRest, unskinned), 2) << "no pose";
+
+    const std::vector<BRITE::Color> cannot = lit(model, BRITE::ModelPose::FromClip(7, 0.5f));
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 0) << "a clip the model lacks: not skinned";
+    EXPECT_EQ(LargestDifference(cannot, atRest), 0) << "a pose it cannot take is the rest draw, bit for bit";
+
+    const std::vector<BRITE::Color> restAsAPose = lit(model, BRITE::ModelPose::FromBones(rest));
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 1) << "the rest as a pose is skinned";
+    EXPECT_LE(LargestDifference(restAsAPose, unskinned), 2) << "the rest as a pose";
+}
+
+// A draw's pose stays with it: the next draw of the same model, in the same pass or the next, is skinned by its own
+// pose alone. (The pictures are the ones worked by hand above, TwoDrawsOfOneModelInOnePassEachDrawTheirOwnPose.)
+//
+//   Same pass: "slide" at 1 s at x = -1.5 -- its slid tip covers (-0.5, 1.75) -- then the turned tip at x = +1.5 --
+//   which covers (1.5 - 0.75, 1) = (0.75, 1), and does not reach (2.5, 1.75), where the slide drawn at +1.5 would.
+//   Next pass: the turned tip at +1.5 alone, after a pass that drew the slide there: (0.75, 1) and not (2.5, 1.75).
+//
+// Mutation: a draw's bones kept for whichever draw of the model comes next (worked out once per model, not per draw)
+// -> the turned draw shows the slide: drawn at (2.5, 1.75), not at (0.75, 1).
+TEST_F(SkeletalAnimationTest, APoseOnTheGpuDoesNotLeakIntoTheNextDraw) {
+    const BRITE::ModelHandle model = Arm();
+    BRITE::ModelPose turned = MovedAndTurned();
+    turned.Bones[0].Translation = {0.0f, 0.5f, 0.0f};
+
+    const std::vector<BRITE::Color> samePass =
+        Picture({Draw(model, -1.5f, BRITE::ModelPose::FromClip(SLIDE, 1.0f)), Draw(model, 1.5f, turned)});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 2);
+    EXPECT_TRUE(Drawn(samePass, -0.5f, 1.75f)) << "the slide's tip";
+    EXPECT_TRUE(Drawn(samePass, 0.75f, 1.0f)) << "the turned tip, in the same pass";
+    EXPECT_FALSE(Drawn(samePass, 2.5f, 1.75f)) << "the turned draw did not take the slide";
+
+    Picture({Draw(model, 1.5f, BRITE::ModelPose::FromClip(SLIDE, 1.0f))});
+    const std::vector<BRITE::Color> nextPass = Picture({Draw(model, 1.5f, turned)});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 1);
+    EXPECT_TRUE(Drawn(nextPass, 0.75f, 1.0f)) << "the turned tip, in the next pass";
+    EXPECT_FALSE(Drawn(nextPass, 2.5f, 1.75f)) << "the next pass did not keep the last pass's slide";
+}
+
+// A model with no skin is drawn exactly as before: by the same unskinned program, whatever skinned draws come before
+// it in the pass. A square at x = 2.5, lit, alone and then after a posed arm at x = -2 in the same pass: the square's
+// side of the picture (x from 0.75, columns 36 to 63 -- (0.75 + 3.75) x 8 = 36) is the same, bit for bit. And only
+// the skinned variant has the bone array at all.
+//
+// Mutation: the unskinned program not put back after a skinned draw -> the square is drawn by the skinned shader, its
+// vertices sent to bone 0 by the attribute default (0, 0, 0, 1): moved or gone.
+TEST_F(SkeletalAnimationTest, AModelWithNoSkinIsDrawnByTheSameProgramAfterASkinnedOne) {
+    const BRITE::ModelHandle arm = Arm();
+    BRITE::MeshData square;
+    square.Positions = {{-0.5f, 0.0f, 0.0f}, {0.5f, 0.0f, 0.0f}, {0.5f, 1.0f, 0.0f}, {-0.5f, 1.0f, 0.0f}};
+    square.Normals.assign(4, {0.0f, 0.0f, 1.0f});
+    square.Indices = {0, 1, 2, 0, 2, 3};
+    const BRITE::ModelHandle plain = m_backend.LoadModelFromMesh(square);
+    ASSERT_NE(plain, BRITE::NullModelHandle);
+    m_models.push_back(plain);
+
+    BRITE::ModelDrawCommand squareDraw = Draw(plain, 2.5f);
+    squareDraw.Material.Unlit = false;
+    BRITE::ModelDrawCommand armDraw = Draw(arm, -2.0f, BRITE::ModelPose::FromClip(LIFT, 0.5f));
+    armDraw.Material.Unlit = false;
+    const std::vector<BRITE::Color> alone = Picture({squareDraw}, {SideLight()});
+    const std::vector<BRITE::Color> after = Picture({armDraw, squareDraw}, {SideLight()});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 1);
+    EXPECT_TRUE(Drawn(alone, 2.5f, 0.5f, 100)) << "the square is drawn, lit";
+    int differing = 0;
+    for (int row = 0; row < SIZE; ++row)
+        for (int column = 36; column < SIZE; ++column) {
+            const BRITE::Color a = alone[static_cast<std::size_t>(row * SIZE + column)];
+            const BRITE::Color b = after[static_cast<std::size_t>(row * SIZE + column)];
+            differing += a.r != b.r || a.g != b.g || a.b != b.b || a.a != b.a;
+        }
+    EXPECT_EQ(differing, 0) << "pixels of the square a skinned draw before it changed";
+
+    EXPECT_FALSE(m_backend.PbrVariantHasUniform(false, 0, "boneRows")) << "the unskinned program has no bones";
+    EXPECT_TRUE(m_backend.SkinnedVariantHasUniform("boneRows"));
+}
+
+// THE BONE CAP. The skinned shader holds MostGpuSkinBones = 64 bones, three vectors each: boneRows[0] to
+// boneRows[3 x 64 - 1] = boneRows[191], and no boneRows[192]. A model of 64 bones is skinned on the GPU; one of 65 on
+// the CPU, as every posed draw was before, and draws the same.
+//
+//   Each is the arm below a chain of fillers (ArmBelow): 62 fillers + root + tip = 64 bones, the mesh bound to bones 62
+//   and 63; 63 fillers + root + tip = 65, bound to bones 63 and 64 -- the last bone past the shader's array. "slide" at
+//   1 s moves tip (1, 0), so the slid tip covers (1, 1.75) at x = 0, where nothing is at rest (the cases above).
+//
+// Mutation: the cap not checked (every skin on the GPU) -> the 65-bone model is skinned in the shader, whose array has
+// no bone 64: tip's vertices are taken by the last bone it has, root, which the slide does not move -- the slid tip is
+// not drawn, and the model reads as skinned on the GPU.
+TEST_F(SkeletalAnimationTest, AModelOverTheBoneCapIsSkinnedOnTheCpu) {
+    ASSERT_EQ(RaylibRenderBackend::MostGpuSkinBones, 64);
+    EXPECT_TRUE(m_backend.SkinnedVariantHasUniform("boneRows[191]")) << "the last row of bone 63";
+    EXPECT_FALSE(m_backend.SkinnedVariantHasUniform("boneRows[192]")) << "there is no bone 64";
+
+    auto load = [&](const char* name, int fillers) {
+        const BRITE::ModelHandle model =
+            m_backend.LoadModel(WriteSkinnedGltf(m_folder, name, ArmBelow(fillers), SlideOfTip(fillers + 1),
+                                                 static_cast<unsigned char>(fillers))
+                                    .c_str());
+        EXPECT_NE(model, BRITE::NullModelHandle);
+        m_models.push_back(model);
+        BRITE::ModelSkeleton skeleton;
+        EXPECT_TRUE(m_backend.ReadModelSkeleton(model, skeleton));
+        EXPECT_EQ(skeleton.Bones.size(), static_cast<std::size_t>(fillers + 2)) << name;
+        return model;
+    };
+    const BRITE::ModelHandle atCap = load("cap64", 62);
+    const BRITE::ModelHandle overCap = load("cap65", 63);
+    EXPECT_TRUE(m_backend.ModelSkinsOnGpu(atCap));
+    EXPECT_FALSE(m_backend.ModelSkinsOnGpu(overCap));
+
+    const std::vector<BRITE::Color> gpu = Picture({Draw(atCap, 0.0f, BRITE::ModelPose::FromClip(0, 1.0f))});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 1) << "64 bones: on the GPU";
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0);
+    EXPECT_TRUE(Drawn(gpu, 1.0f, 1.75f)) << "64 bones: the slid tip";
+
+    const std::vector<BRITE::Color> cpu = Picture({Draw(overCap, 0.0f, BRITE::ModelPose::FromClip(0, 1.0f))});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 0) << "65 bones: not on the GPU";
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 1) << "65 bones: on the CPU";
+    EXPECT_TRUE(Drawn(cpu, 1.0f, 1.75f)) << "65 bones: the slid tip";
+    EXPECT_LE(LargestDifference(gpu, cpu), 2) << "the two draw the same arm in the same pose";
 }

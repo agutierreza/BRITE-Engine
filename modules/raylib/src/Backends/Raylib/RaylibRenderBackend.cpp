@@ -254,6 +254,17 @@ struct RaylibRenderBackend::Skin {
     // Which draw put them there: the pass (m_passSerial; 0 for none) and the command's index in it.
     std::uint64_t posedPass = 0;
     std::size_t posedCommand = 0;
+
+    // GPU SKINNING. Whether the model is skinned on the GPU at all (no more than MostGpuSkinBones bones), and each
+    // mesh's bone index and weight buffers, attached to its vertex array at load: 0 for a mesh that has no bones.
+    bool gpu = false;
+    std::vector<std::pair<unsigned int, unsigned int>> boneBuffers;
+    // The bone matrices of the draw that last asked (PoseBonesForDraw): three rows a bone, the pass and the command
+    // they are for, and whether that draw is posed.
+    std::vector<float> rows;
+    std::uint64_t rowsPass = 0;
+    std::size_t rowsCommand = 0;
+    bool rowsPosed = false;
 };
 
 // A render target as described (IRenderBackend.hpp). Its objects are the backend's own (RaylibPostChain), and a raylib
@@ -505,14 +516,17 @@ float RaylibRenderBackend::HeldBlendWeight(float weight) {
     return weight > 1.0f ? 1.0f : weight;
 }
 
-bool RaylibRenderBackend::PoseModel(BRITE::ModelHandle handle, const BRITE::ModelPose& pose) {
+bool RaylibRenderBackend::ApplyPose(BRITE::ModelHandle handle, const BRITE::ModelPose& pose, bool skinVertices) {
     auto skinIt = m_skins.find(handle);
     auto modelIt = m_models.find(handle);
     if (skinIt == m_skins.end() || modelIt == m_models.end())
         return false;
-    Skin& skin = *skinIt->second;
-    skin.posedPass = 0; // whatever is in the buffers now, no draw has put it there
-    const ::Model& model = *static_cast<const ::Model*>(modelIt->second);
+    const Skin& skin = *skinIt->second;
+    // raylib poses the bones of the model it is given and then skins every mesh of it: given a copy that lists no
+    // meshes, it poses the bones -- the model's own, which the copy shares -- and skins nothing.
+    ::Model model = *static_cast<const ::Model*>(modelIt->second);
+    if (!skinVertices)
+        model.meshCount = 0;
     const int boneCount = static_cast<int>(model.skeleton.boneCount);
 
     // A clip the model has, whose every keyframe moves every bone.
@@ -564,7 +578,18 @@ bool RaylibRenderBackend::PoseModel(BRITE::ModelHandle handle, const BRITE::Mode
         }
         break;
     }
-    if (posed) {
+    return posed;
+}
+
+bool RaylibRenderBackend::PoseModel(BRITE::ModelHandle handle, const BRITE::ModelPose& pose) {
+    auto skinIt = m_skins.find(handle);
+    auto modelIt = m_models.find(handle);
+    if (skinIt == m_skins.end() || modelIt == m_models.end())
+        return false;
+    Skin& skin = *skinIt->second;
+    skin.posedPass = 0; // whatever is in the buffers now, no draw has put it there
+    const ::Model& model = *static_cast<const ::Model*>(modelIt->second);
+    if (ApplyPose(handle, pose, true)) {
         // raylib's CPU skinner uploads the posed positions to the position buffer, but the posed normals to the buffer
         // its shader-location enum names (SHADER_LOC_VERTEX_NORMAL, 3), which is the COLOUR buffer: the normal buffer
         // is attribute location 2 (RL_DEFAULT_SHADER_ATTRIB_LOCATION_NORMAL), where DrawMesh reads normals. So the
@@ -606,9 +631,54 @@ void RaylibRenderBackend::PoseForDraw(BRITE::ModelHandle handle, const BRITE::Mo
     Skin& skin = *skinIt->second;
     if (skin.posedPass == m_passSerial && skin.posedCommand == command)
         return;
-    PoseModel(handle, pose);
+    if (PoseModel(handle, pose))
+        ++m_cpuSkinnings;
     skin.posedPass = m_passSerial;
     skin.posedCommand = command;
+}
+
+bool RaylibRenderBackend::PoseBonesForDraw(BRITE::ModelHandle handle, const BRITE::ModelPose& pose,
+                                           std::size_t command) {
+    auto skinIt = m_skins.find(handle);
+    auto modelIt = m_models.find(handle);
+    if (skinIt == m_skins.end() || modelIt == m_models.end())
+        return false;
+    Skin& skin = *skinIt->second;
+    // The shader skins the bound geometry: a CPU pose the depth pass, the velocity draw or a read-back left in the
+    // buffers goes back to rest first.
+    if (skin.posed)
+        PoseModel(handle, BRITE::ModelPose{});
+    // This very draw's bones are worked out already: its earlier meshes, or the planar reflection's draw of it.
+    if (skin.rowsPass == m_passSerial && skin.rowsCommand == command)
+        return skin.rowsPosed;
+    skin.rowsPass = m_passSerial;
+    skin.rowsCommand = command;
+    skin.rowsPosed = ApplyPose(handle, pose, false);
+    if (!skin.rowsPosed)
+        return false;
+    // Each bone's matrix, as raylib's skinner applies it (Vector3Transform): x' = m0 x + m4 y + m8 z + m12, and so on
+    // down the rows. The rows go as they are; the fourth, 0 0 0 1 for every affine matrix, is not sent.
+    const ::Model& model = *static_cast<const ::Model*>(modelIt->second);
+    const std::size_t boneCount = model.skeleton.boneCount;
+    skin.rows.resize(boneCount * 12);
+    for (std::size_t b = 0; b < boneCount; ++b) {
+        const ::Matrix& m = model.boneMatrices[b];
+        const float rows[12] = {m.m0, m.m4, m.m8, m.m12, m.m1, m.m5, m.m9, m.m13, m.m2, m.m6, m.m10, m.m14};
+        std::memcpy(&skin.rows[b * 12], rows, sizeof(rows));
+    }
+    return true;
+}
+
+bool RaylibRenderBackend::ModelSkinsOnGpu(BRITE::ModelHandle model) const {
+    auto skinIt = m_skins.find(model);
+    return skinIt != m_skins.end() && skinIt->second->gpu && !m_gpuSkinningRefused;
+}
+
+bool RaylibRenderBackend::SkinnedVariantHasUniform(const char* uniformName) {
+    PbrVariant variant;
+    variant.skinned = true;
+    EnsurePbrShader(variant);
+    return ::GetShaderLocation(*static_cast<::Shader*>(m_shaders[m_pbrShader]), uniformName) >= 0;
 }
 
 int RaylibRenderBackend::AddClips(BRITE::ModelHandle handle, const char* fileName) {
@@ -702,6 +772,8 @@ void RaylibRenderBackend::UseBlend(bool additive) const {
 void RaylibRenderBackend::SubmitRenderPass(const BRITE::RenderPass& pass) {
     ++m_passSerial;
     m_modelDrawCalls = 0;
+    m_gpuSkinnedDraws = 0;
+    m_cpuSkinnings = 0;
     // What the last pass blurred is read back only as the last pass's.
     if (m_post)
         m_post->ForgetLastBlur();
@@ -1065,14 +1137,19 @@ void RaylibRenderBackend::Draw3D(const BRITE::RenderPass& pass, bool hdr) {
         variant.shadowCascades = m_shadowFrame->cascades;
         variant.shadowFilter = static_cast<int>(pass.Shadows.Filter);
     }
-    bool lit[2] = {false, false};
-    auto useVariant = [&](bool instanced) {
+    // And the skinned variant, for a posed skinned model's meshes (pbr.vs; GPU SKINNING in the header).
+    bool lit[4] = {false, false, false, false};
+    PbrVariant inUse;
+    auto useVariant = [&](bool instanced, bool skinned = false) {
         PbrVariant wanted = variant;
         wanted.instanced = instanced;
+        wanted.skinned = skinned;
         EnsurePbrShader(wanted);
-        if (!lit[instanced ? 1 : 0]) {
+        inUse = wanted;
+        const int which = (instanced ? 1 : 0) | (skinned ? 2 : 0);
+        if (!lit[which]) {
             ApplyPassLighting(pass);
-            lit[instanced ? 1 : 0] = true;
+            lit[which] = true;
         }
     };
     if (!pass.ModelCommands.empty())
@@ -1198,17 +1275,47 @@ void RaylibRenderBackend::Draw3D(const BRITE::RenderPass& pass, bool hdr) {
         const ::Color tint = {cmd.Material.AlbedoTint.r, cmd.Material.AlbedoTint.g, cmd.Material.AlbedoTint.b,
                               cmd.Material.AlbedoTint.a};
 
-        // This draw's pose goes into the model's vertex buffers before the first of its meshes this call draws -- the
-        // opaque stage draws a command's opaque meshes, the translucent stage one mesh at a time, interleaved with
-        // other draws -- so every mesh is drawn in its own command's pose, and two draws in one pass never share one.
+        // This draw's pose is applied before the first of its meshes this call draws -- the opaque stage draws a
+        // command's opaque meshes, the translucent stage one mesh at a time, interleaved with other draws -- so every
+        // mesh is drawn in its own command's pose, and two draws in one pass never share one. On the GPU: the draw's
+        // bone matrices into the skinned variant, which every mesh with bones is drawn with (a mesh without, as the
+        // CPU skinner leaves it, at rest). On the CPU: the pose into the model's vertex buffers.
+        const std::size_t command = static_cast<std::size_t>(&cmd - pass.ModelCommands.data());
         bool posed = false;
+        bool onGpu = false;
+        bool bonesSent = false;
+        const Skin* skin = nullptr;
         for (int m = 0; m < rlModel->meshCount; ++m) {
             if ((onlyMesh >= 0 && m != onlyMesh) || meshTranslucent(cmd, *rlModel, m) != translucentStage)
                 continue;
             if (!posed) {
-                PoseForDraw(cmd.Model, cmd.Pose, static_cast<std::size_t>(&cmd - pass.ModelCommands.data()));
                 posed = true;
+                if (ModelSkinsOnGpu(cmd.Model) && PoseBonesForDraw(cmd.Model, cmd.Pose, command)) {
+                    skin = m_skins[cmd.Model].get();
+                    useVariant(false, true);
+                    onGpu = !ShaderRefused(*static_cast<::Shader*>(m_shaders[m_pbrShader]));
+                    if (!onGpu) {
+                        // The device refused the skinned variant (EnsurePbrShader has said so): this draw, and every
+                        // posed draw after it, is skinned on the CPU.
+                        m_gpuSkinningRefused = true;
+                        useVariant(false, false);
+                    }
+                }
+                if (!onGpu)
+                    PoseForDraw(cmd.Model, cmd.Pose, command);
             }
+            const bool skinned = onGpu && skin->boneBuffers[static_cast<std::size_t>(m)].first != 0;
+            if (inUse.instanced || inUse.skinned != skinned)
+                useVariant(false, skinned);
+            if (skinned && !bonesSent) {
+                // The draw's bones, into the skinned program, which keeps them for each of its meshes drawn below.
+                ::rlEnableShader(static_cast<::Shader*>(m_shaders[m_pbrShader])->id);
+                ::rlSetUniform(m_pbrLocs.boneRows, skin->rows.data(), RL_SHADER_UNIFORM_VEC4,
+                               static_cast<int>(skin->rows.size() / 4));
+                bonesSent = true;
+            }
+            if (skinned)
+                ++m_gpuSkinnedDraws;
             drawMesh(cmd.Model, cmd.Material, *rlModel, m, writesDepth, tint,
                      [&](const ::Mesh& mesh, const ::Material& material) { ::DrawMesh(mesh, material, transform); });
         }
@@ -2410,11 +2517,24 @@ void RaylibRenderBackend::EnsurePbrShader(const PbrVariant& variant) {
     std::string vertex = EmbeddedShaders::PBR_VERTEX;
     if (variant.instanced)
         vertex.insert(vertex.find('\n') + 1, "#define BRITE_INSTANCED 1\n");
+    // And a posed skinned model's, skinned in the shader.
+    if (variant.skinned)
+        vertex.insert(vertex.find('\n') + 1, "#define BRITE_SKINNED 1\n");
     if (m_refuseInstancedShadowsForTest && variant.instanced && variant.shadowCascades > 0)
+        vertex.insert(vertex.find('\n') + 1, "#error refused for a test\n");
+    if (m_refuseGpuSkinningForTest && variant.skinned)
         vertex.insert(vertex.find('\n') + 1, "#error refused for a test\n");
     m_pbrShader = LoadShaderFromMemory(vertex.c_str(), fragment.c_str());
     m_pbrLocs = {};
     ::Shader* shader = static_cast<::Shader*>(m_shaders[m_pbrShader]);
+    if (ShaderRefused(*shader) && variant.skinned) {
+        // The skinned variant refused, with or without shadows: a posed draw is skinned on the CPU instead
+        // (Draw3D), which keeps every feature the pass asked for -- not drawn here without its shadows.
+        spdlog::error("BRITE: the lit shader's skinned variant was refused; posed skinned models are skinned on the "
+                      "CPU");
+        m_pbrVariants[key] = {m_pbrShader, m_pbrLocs};
+        return;
+    }
     if (ShaderRefused(*shader) && variant.shadowCascades > 0) {
         // The shadows are what the device refused: the same features without them, rather than no program. Only
         // a model draw's variant refuses these shadows for the passes after it; an instanced one's refusal drops them
@@ -2495,6 +2615,7 @@ void RaylibRenderBackend::EnsurePbrShader(const PbrVariant& variant) {
     m_pbrLocs.skyColor = loc("skyColor");
     m_pbrLocs.planarMap = loc("planarMap");
     m_pbrLocs.planarMatrix = loc("planarMatrix");
+    m_pbrLocs.boneRows = loc("boneRows");
     for (int c = 0; c < BRITE::ShadowCascades::MaxCascades; ++c) {
         const std::string at = "[" + std::to_string(c) + "]";
         m_pbrLocs.shadowMatrix[c] = loc(("shadowMatrix" + at).c_str());
@@ -3128,6 +3249,34 @@ BRITE::ModelHandle RaylibRenderBackend::LoadModel(const char* fileName) {
             skin->rest[static_cast<std::size_t>(i)] =
                 parent >= 0 && parent < boneCount ? RelativeTo(model->skeleton.bindPose[parent], placed) : placed;
         }
+        // GPU SKINNING: each mesh's bone indices and weights, as raylib loaded them for its CPU skinner, attached to
+        // the mesh's own vertex array where the skinned variant reads them (raylib's locations for them, which it
+        // leaves empty unless built for its own GPU skinning). Only an unskinned draw reads the array otherwise, and
+        // it never reads these two. A model with more bones than the shader's array holds is skinned on the CPU.
+        skin->gpu = boneCount <= MostGpuSkinBones;
+        skin->boneBuffers.assign(static_cast<std::size_t>(model->meshCount), {0u, 0u});
+        if (!skin->gpu)
+            spdlog::warn("BRITE: {}: {} bones, more than the {} the lit shader skins; its poses are skinned on the CPU",
+                         fileName, boneCount, MostGpuSkinBones);
+        for (int m = 0; m < model->meshCount && skin->gpu; ++m) {
+            const ::Mesh& mesh = model->meshes[m];
+            if (mesh.boneIndices == nullptr || mesh.boneWeights == nullptr || mesh.vertexCount <= 0)
+                continue;
+            if (mesh.vaoId == 0 || !::rlEnableVertexArray(mesh.vaoId)) {
+                skin->gpu = false; // no vertex array to attach them to (a GL without them): the CPU skins it all
+                break;
+            }
+            const unsigned int indices = ::rlLoadVertexBuffer(mesh.boneIndices, mesh.vertexCount * 4, false);
+            ::rlSetVertexAttribute(RL_DEFAULT_SHADER_ATTRIB_LOCATION_BONEINDICES, 4, RL_UNSIGNED_BYTE, false, 0, 0);
+            ::rlEnableVertexAttribute(RL_DEFAULT_SHADER_ATTRIB_LOCATION_BONEINDICES);
+            const unsigned int weights =
+                ::rlLoadVertexBuffer(mesh.boneWeights, mesh.vertexCount * 4 * static_cast<int>(sizeof(float)), false);
+            ::rlSetVertexAttribute(RL_DEFAULT_SHADER_ATTRIB_LOCATION_BONEWEIGHTS, 4, RL_FLOAT, false, 0, 0);
+            ::rlEnableVertexAttribute(RL_DEFAULT_SHADER_ATTRIB_LOCATION_BONEWEIGHTS);
+            ::rlDisableVertexArray();
+            ::rlDisableVertexBuffer();
+            skin->boneBuffers[static_cast<std::size_t>(m)] = {indices, weights};
+        }
         m_skins[handle] = std::move(skin);
         AddClips(handle, fileName); // none is not a failure: a body posed from code needs no clip
     }
@@ -3288,6 +3437,12 @@ void RaylibRenderBackend::UnloadModel(BRITE::ModelHandle model) {
         if (auto skinIt = m_skins.find(model); skinIt != m_skins.end()) {
             for (const auto& [clips, count] : skinIt->second->loaded)
                 ::UnloadModelAnimations(clips, count);
+            for (const auto& [indices, weights] : skinIt->second->boneBuffers) {
+                if (indices != 0)
+                    ::rlUnloadVertexBuffer(indices);
+                if (weights != 0)
+                    ::rlUnloadVertexBuffer(weights);
+            }
             m_skins.erase(skinIt);
         }
     }

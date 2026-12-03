@@ -393,9 +393,12 @@ precision highp sampler2DShadow;")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BRITE_SHADER_DIR}/tone_curve.glsl")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${BRITE_SHADER_DIR}/motion_depth.glsl")
     # The variants the backend compiles (RaylibRenderBackend.cpp, EnsurePbrShader and the shadow pass;
-    # RaylibPostChain.cpp, the motion velocity draw): an instanced vertex stage, and the lit fragment stage with every
-    # combination of its features -- up to BRITE::MaxCascades shadow cascades (ShadowCascades.hpp).
+    # RaylibPostChain.cpp, the motion velocity draw): an instanced vertex stage, the lit one skinned, and the lit
+    # fragment stage with every combination of its features -- up to BRITE::MaxCascades shadow cascades
+    # (ShadowCascades.hpp).
     set(BRITE_INSTANCED_VARIANT "#define BRITE_INSTANCED 1\n")
+    # The lit vertex stage's skinned variant: a posed skinned model, skinned in the shader.
+    set(BRITE_SKINNED_VARIANT "#define BRITE_SKINNED 1\n")
     set(BRITE_PBR_FS_VARIANTS "")
     foreach(hdr 0 1)
         foreach(cascades 0 1 2 3 4)
@@ -408,7 +411,7 @@ precision highp sampler2DShadow;")
             endforeach()
         endforeach()
     endforeach()
-    brite_read_shader(BRITE_PBR_VS pbr.vs "${BRITE_INSTANCED_VARIANT}")
+    brite_read_shader(BRITE_PBR_VS pbr.vs "${BRITE_INSTANCED_VARIANT}" "${BRITE_SKINNED_VARIANT}")
     brite_read_shader(BRITE_PBR_FS pbr.fs ${BRITE_PBR_FS_VARIANTS})
     configure_file(modules/raylib/src/Backends/Raylib/PbrShaderSource.hpp.in
                    "${CMAKE_CURRENT_BINARY_DIR}/generated/Backends/Raylib/PbrShaderSource.hpp" @ONLY)
