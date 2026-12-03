@@ -169,15 +169,16 @@ class RaylibRenderBackend : public IRenderBackend {
 
     // SKELETAL ANIMATION, as raylib does it (ModelPose.hpp for the contract).
     //
-    // GPU SKINNING, in the lit draw and the sun shadows' depth pass: a posed draw's bones are posed on the CPU with
-    // raylib's own math -- a matrix a bone, from where it was bound to where the pose puts it -- and sent to the
-    // skinned variant of the shader that draws it, which moves each vertex by its up to four bones as it draws it: the
-    // lit draw's (pbr.vs) and the depth pass's in every cascade (shadow_depth.vs), each BRITE_SKINNED, each by the same
-    // sums, so a shadow lands where the lit surface is. The model's vertex buffers keep the bound geometry; the bone
-    // indices and weights are attached to each mesh when the model loads. So a posed draw costs bones, not vertices,
-    // on the CPU, and two draws of one model in one pass each draw their own pose. A draw at rest -- no pose, or one
-    // the model cannot take -- is drawn by the shaders every unskinned model is, as it was bound. Normals turn as the
-    // surface does, tangents too.
+    // GPU SKINNING, in every pass that draws a posed model: a posed draw's bones are posed on the CPU with raylib's own
+    // math -- a matrix a bone, from where it was bound to where the pose puts it -- and sent to the skinned variant of
+    // the shader that draws it, which moves each vertex by its up to four bones as it draws it: the lit draw's
+    // (pbr.vs), the sun shadows' depth pass in every cascade (shadow_depth.vs) and motion blur's velocity draw
+    // (motion_velocity.vs), each BRITE_SKINNED, each by the same sums, so a shadow and a streak land where the lit
+    // surface is; the velocity draw skins both ends of a draw's motion by its one pose. The model's vertex buffers keep
+    // the bound geometry; the bone indices and weights are attached to each mesh when the model loads. So a posed draw
+    // costs bones, not vertices, on the CPU, and two draws of one model in one pass each draw their own pose. A draw at
+    // rest -- no pose, or one the model cannot take -- is drawn by the shaders every unskinned model is, as it was
+    // bound. Normals turn as the surface does, tangents too.
     //
     // CPU SKINNING, the fallback: a posed draw transforms every vertex of the model by each of its bones, and uploads
     // the posed positions and normals into the model's own vertex buffers just before its meshes are drawn -- vertices
@@ -185,8 +186,9 @@ class RaylibRenderBackend : public IRenderBackend {
     // Tangents stay as they were bound. It skins a model with more than MostGpuSkinBones bones; every posed draw once
     // the device has refused the lit shader's skinned variant (logged once), or only a pass's posed draws when the
     // device refuses the skinning beside that pass's shadows alone; a posed caster's shadow once the device has refused
-    // the depth shader's skinned variant (its lit draw still skinned on the GPU); the read-back (ReadPosedModelMeshes);
-    // and motion blur's velocity draw, whose shader does not skin. A model with no skin costs nothing either way.
+    // the depth shader's skinned variant, and a posed draw's motion once it has refused the velocity shader's (its lit
+    // draw still skinned on the GPU either way); and the read-back (ReadPosedModelMeshes). A model with no skin costs
+    // nothing either way.
     //
     // Clips are read from glTF and GLB files, which raylib samples at ClipSamplesPerSecond. A skinned IQM or M3D
     // model loads its bones and takes a pose from code, but no clips: raylib keeps their keyframes and not their
@@ -207,27 +209,32 @@ class RaylibRenderBackend : public IRenderBackend {
     static float HeldBlendWeight(float weight);
 
     // The most bones a model may have and be skinned on the GPU: the skinned shaders' bone array (BRITE_SKIN_BONES in
-    // pbr.vs and shadow_depth.vs), three vectors a bone. A model with more is skinned on the CPU, in every pass, as
-    // before, and its load says so in the log. 64 bones fit a minimum GLSL ES 3.00 device's 256 vertex uniform vectors
-    // with room to spare: 192 and the lit shader's three matrices are 204, 192 and the depth shader's one are 196.
+    // pbr.vs, shadow_depth.vs and motion_velocity.vs), three vectors a bone. A model with more is skinned on the CPU,
+    // in every pass, as before, and its load says so in the log. 64 bones fit a minimum GLSL ES 3.00 device's 256
+    // vertex uniform vectors with room to spare: 192 and the lit shader's three matrices are 204, 192 and the depth
+    // shader's one are 196, 192 and the velocity shader's two are 200.
     static constexpr int MostGpuSkinBones = 64;
     // Whether a posed draw of this model is skinned on the GPU: it has a skin, no more than MostGpuSkinBones bones,
     // and the device has not refused the lit shader's skinned variant. For tests and tools.
     bool ModelSkinsOnGpu(BRITE::ModelHandle model) const;
     // How many lit model meshes the last pass drew skinned on the GPU, how many caster meshes its shadows' depth pass
-    // drew skinned on the GPU (one a cascade), and how many times it skinned a model on the CPU -- a lit draw's
-    // fallback, the depth pass's casters and the velocity draw's alike. For tests and measurements.
+    // drew skinned on the GPU (one a cascade), how many meshes motion blur's velocity draw drew skinned on the GPU, and
+    // how many times it skinned a model on the CPU -- a lit draw's fallback, the depth pass's casters and the velocity
+    // draw's alike. For tests and measurements.
     int LastPassGpuSkinnedDraws() const {
         return m_gpuSkinnedDraws;
     }
     int LastPassGpuSkinnedShadowDraws() const {
         return m_gpuSkinnedShadowDraws;
     }
+    int LastPassGpuSkinnedVelocityDraws() const {
+        return m_gpuSkinnedVelocityDraws;
+    }
     int LastPassCpuSkinnings() const {
         return m_cpuSkinnings;
     }
-    // For tests: every skinned variant -- the lit shader's and the depth pass's -- fails to compile from now on, as on
-    // a device that refuses them.
+    // For tests: every skinned variant -- the lit shader's, the depth pass's and the velocity draw's -- fails to
+    // compile from now on, as on a device that refuses them.
     void RefuseGpuSkinningForTest() {
         m_refuseGpuSkinningForTest = true;
     }
@@ -236,10 +243,17 @@ class RaylibRenderBackend : public IRenderBackend {
     void RefuseShadowedGpuSkinningForTest() {
         m_refuseShadowedGpuSkinningForTest = true;
     }
+    // For tests: the velocity shader's skinned variant alone fails to compile from now on; the lit and depth shaders'
+    // still compile. Before the first pass that blurs.
+    void RefuseSkinnedVelocityForTest() {
+        m_refuseSkinnedVelocityForTest = true;
+    }
     // Whether the lit shader's skinned variant (without shadows) has a uniform of this name; and the depth shader's
     // skinned variant (shadow_depth.vs). For tests.
     bool SkinnedVariantHasUniform(const char* uniformName);
     bool SkinnedDepthVariantHasUniform(const char* uniformName);
+    // And the velocity shader's skinned variant (motion_velocity.vs). For tests.
+    bool SkinnedVelocityVariantHasUniform(const char* uniformName);
 
     // One 8-bit colour channel times another, as the lit shader multiplies a
     // material's colour by a vertex colour, stored back in 8 bits: a * b / 255,
@@ -535,10 +549,12 @@ class RaylibRenderBackend : public IRenderBackend {
     bool ApplyPose(BRITE::ModelHandle model, const BRITE::ModelPose& pose, bool skinVertices);
     bool m_refuseGpuSkinningForTest = false;
     bool m_refuseShadowedGpuSkinningForTest = false;
+    bool m_refuseSkinnedVelocityForTest = false;
     // The device refused the lit shader's skinned variant: every posed draw from then on is skinned on the CPU.
     bool m_gpuSkinningRefused = false;
     int m_gpuSkinnedDraws = 0;
     int m_gpuSkinnedShadowDraws = 0;
+    int m_gpuSkinnedVelocityDraws = 0;
     int m_cpuSkinnings = 0;
     // Counts the passes submitted, so a pose a draw left is never taken for one of a later pass -- and each list of
     // draws within a pass: a planar reflection draws its own list, whose command indices are not the pass's, under a

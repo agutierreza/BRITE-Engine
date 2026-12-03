@@ -324,7 +324,7 @@ PostChain::~PostChain() {
     if (m_vao != 0)
         glDeleteVertexArrays(1, &m_vao);
     FreeMotion();
-    for (unsigned int program : {m_velocity, m_velocityInstanced, m_resolve, m_tiles, m_gather})
+    for (unsigned int program : {m_velocity, m_velocityInstanced, m_velocitySkinned, m_resolve, m_tiles, m_gather})
         if (program != 0)
             glDeleteProgram(program);
     if (m_velocityVao != 0)
@@ -630,6 +630,26 @@ bool PostChain::MotionReady() {
     return m_motionReady;
 }
 
+bool PostChain::SkinnedVelocityReady() {
+    if (m_skinnedVelocityTried)
+        return m_velocitySkinned != 0;
+    m_skinnedVelocityTried = true;
+    std::string skinned = EmbeddedShaders::MOTION_VELOCITY_VERTEX;
+    skinned.insert(skinned.find('\n') + 1, "#define BRITE_SKINNED 1\n");
+    if (m_refuseSkinnedVelocityForTest)
+        skinned.insert(skinned.find('\n') + 1, "#error refused for a test\n");
+    m_velocitySkinned =
+        MakeProgram(EmbeddedShaders::MOTION_VELOCITY_FRAGMENT, "skinned motion velocity", skinned.c_str());
+    if (m_velocitySkinned == 0)
+        spdlog::error("BRITE: the motion velocity shader's skinned variant was refused; posed skinned draws' motion is "
+                      "skinned on the CPU");
+    return m_velocitySkinned != 0;
+}
+
+bool PostChain::SkinnedVelocityHasUniform(const char* name) {
+    return SkinnedVelocityReady() && glGetUniformLocation(m_velocitySkinned, name) >= 0;
+}
+
 void PostChain::FreeMotion() {
     for (TargetObjects* target : {&m_motion.velocity, &m_motion.motion, &m_motion.rows, &m_motion.tiles,
                                   &m_motion.neighbours, &m_motion.blurred})
@@ -721,8 +741,8 @@ bool PostChain::BeginMotion(std::uint64_t pass) {
     return true;
 }
 
-void PostChain::UseVelocity(bool instanced, bool exempt, const float depthRange[3]) {
-    m_velocityProgram = instanced ? m_velocityInstanced : m_velocity;
+void PostChain::UseVelocity(bool instanced, bool exempt, const float depthRange[3], bool skinned) {
+    m_velocityProgram = skinned ? m_velocitySkinned : instanced ? m_velocityInstanced : m_velocity;
     glUseProgram(m_velocityProgram);
     glUniform1i(Uniform(m_velocityProgram, "sceneDepth"), 0);
     glUniform2f(Uniform(m_velocityProgram, "size"), static_cast<float>(m_motion.width),
@@ -742,6 +762,36 @@ void PostChain::DrawVelocity(unsigned int positions, unsigned int indices, int e
         glDrawElements(GL_TRIANGLES, elements, GL_UNSIGNED_SHORT, nullptr);
     else
         glDrawArrays(GL_TRIANGLES, 0, vertices);
+}
+
+void PostChain::UploadVelocityBones(const float* boneRows, int rowCount) {
+    if (boneRows == nullptr || rowCount <= 0)
+        return;
+    glUniform4fv(Uniform(m_velocityProgram, "boneRows"), rowCount, boneRows);
+}
+
+void PostChain::DrawVelocitySkinned(unsigned int positions, unsigned int indices, int elements, int vertices,
+                                    const float mvpNow[16], const float mvpBefore[16], unsigned int boneIndices,
+                                    unsigned int boneWeights) {
+    if (positions == 0 || boneIndices == 0 || boneWeights == 0)
+        return;
+    glUniformMatrix4fv(Uniform(m_velocityProgram, "mvpNow"), 1, GL_FALSE, mvpNow);
+    glUniformMatrix4fv(Uniform(m_velocityProgram, "mvpBefore"), 1, GL_FALSE, mvpBefore);
+    BindPositions(positions, indices);
+    // The bone indices and weights as the mesh's own vertex array reads them (RaylibRenderBackend's load): the indices
+    // four unsigned bytes taken as whole floats, the weights four floats.
+    glBindBuffer(GL_ARRAY_BUFFER, boneIndices);
+    glEnableVertexAttribArray(7);
+    glVertexAttribPointer(7, 4, GL_UNSIGNED_BYTE, GL_FALSE, 0, nullptr);
+    glBindBuffer(GL_ARRAY_BUFFER, boneWeights);
+    glEnableVertexAttribArray(8);
+    glVertexAttribPointer(8, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
+    if (indices != 0)
+        glDrawElements(GL_TRIANGLES, elements, GL_UNSIGNED_SHORT, nullptr);
+    else
+        glDrawArrays(GL_TRIANGLES, 0, vertices);
+    glDisableVertexAttribArray(7);
+    glDisableVertexAttribArray(8);
 }
 
 void PostChain::UploadVelocityInstances(const float* placements, int count, bool withBefore) {

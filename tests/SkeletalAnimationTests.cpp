@@ -1628,3 +1628,289 @@ TEST_F(SkeletalAnimationTest, AReflectionsDrawsKeepTheirOwnPosesBesideTheShadows
             backend->UnloadModel(still);
     }
 }
+
+// ---------------------------------------------------------------------------
+// GPU SKINNING IN MOTION BLUR'S VELOCITY DRAW (RaylibRenderBackend.hpp): a posed draw's motion written from the
+// vertices the velocity shader skins, as its lit draw's are.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// THE MOTION of the cases below: the picture above (the camera at (0.25, 1, 5), orthographic, 8 units across on 64
+// pixels: column (x + 3.75) x 8, row (5 - y) x 8 from the top) drawn with motion blur on -- shutter 1, the longest
+// streak 32 pixels (no motion here is longer), one sample a pixel -- under a camera that did not move. Read back
+// (ReadLastMotionVectors) bottom row first, four floats a pixel: x and y in pixels, +y up; 1 in the third for an exempt
+// pixel. A pixel no moving draw writes takes the camera's motion, none.
+//
+// A point at x moves 8 pixels for each unit it moves (ndc (x - 0.25) / 4, times a half, times 64), along y alike.
+std::vector<float> BlurredMotion(RaylibRenderBackend& backend, const std::vector<BRITE::ModelDrawCommand>& draws) {
+    BRITE::Camera3D camera{
+        {0.25f, 1.0f, 5.0f}, {0.25f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, 8.0f, BRITE::CameraProjection::Orthographic};
+    const BRITE::TextureHandle target = backend.LoadRenderTexture(SIZE, SIZE);
+    BRITE::RenderPass pass;
+    pass.TargetFramebuffer = target;
+    pass.ClearColor = {0, 0, 0, 255};
+    pass.Camera3DPtr = &camera;
+    pass.ModelCommands = draws;
+    pass.Post.Samples = 1;
+    pass.Post.MotionBlur.Enabled = true;
+    pass.Post.MotionBlur.Shutter = 1.0f;
+    pass.Post.MotionBlur.MaxLength = 32.0f;
+    pass.Post.MotionBlur.PreviousCamera = camera;
+    backend.SubmitRenderPass(pass);
+    int width = 0, height = 0;
+    std::vector<float> rgba;
+    EXPECT_TRUE(backend.ReadLastMotionVectors(width, height, rgba));
+    EXPECT_EQ(width * height, SIZE * SIZE);
+    backend.UnloadRenderTexture(target);
+    if (rgba.size() != static_cast<std::size_t>(SIZE * SIZE * 4))
+        rgba.assign(static_cast<std::size_t>(SIZE * SIZE * 4), 1e9f);
+    return rgba;
+}
+
+// The motion of the pixel under world (x, y), and the index of its first float.
+std::size_t MotionIndex(float x, float y) {
+    const int column = static_cast<int>(std::floor((x + 3.75f) * 8.0f));
+    const int rowFromTop = static_cast<int>(std::floor((5.0f - y) * 8.0f));
+    return static_cast<std::size_t>((SIZE - 1 - rowFromTop) * SIZE + column) * 4;
+}
+void ExpectMotion(const std::vector<float>& motion, float x, float y, float expectedX, float expectedY,
+                  const std::string& what) {
+    const std::size_t i = MotionIndex(x, y);
+    EXPECT_NEAR(motion[i], expectedX, 0.05f) << what << " (x)";
+    EXPECT_NEAR(motion[i + 1], expectedY, 0.05f) << what << " (y)";
+}
+// How many pixels moved more than half a pixel.
+int Moving(const std::vector<float>& motion) {
+    int moving = 0;
+    for (std::size_t i = 0; i + 1 < motion.size(); i += 4)
+        moving += std::hypot(motion[i], motion[i + 1]) > 0.5f ? 1 : 0;
+    return moving;
+}
+
+// A draw that stood last frame where it stands, at half its size about its own origin: last frame a point of it was
+// at d + 0.5 l, where l is the point in the model (posed) and d the draw's position; now it is at d + l. So it moved
+// 0.5 l units, 4 l pixels -- and l is the pixel's own place less d. Its motion, worked by hand at any pixel it covers,
+// is 4 x (the pixel's centre - d).
+BRITE::ModelDrawCommand ShrunkLastFrame(BRITE::ModelDrawCommand draw) {
+    draw.Previous = BRITE::Placement{draw.Position, draw.Rotation, {0.5f, 0.5f, 1.0f}};
+    return draw;
+}
+
+} // namespace
+
+// A posed draw's motion is skinned on the GPU, at both ends of the motion, as the CPU skinner's is.
+//
+// BY HAND: the arm at the origin, "slide" at 1 s (its tip moved (1, 0): v2 (1, 1), v3 (0, 1), v4 (1.5, 2), v5 (0.5,
+// 2)), shrunk to half last frame (ShrunkLastFrame), so its motion is 4 x the pixel's centre.
+//   The pixel under (1, 1.75): column floor(4.75 x 8) = 38, centre x 38.5 / 8 - 3.75 = 1.0625; row floor(3.25 x 8) =
+//   26, centre y 5 - 26.5 / 8 = 1.6875. The slid upper quad at y 1.6875 runs from 0 + 0.5 x 0.6875 = 0.34375 to
+//   1.34375, so it covers the centre, and the arm at rest (x up to 0.5) does not: motion (4.25, 6.75).
+//   The pixel under (0, 0.25): centre (0.0625, 0.1875), in the lower quad (x -0.41 to 0.59 there): motion (0.25, 0.75).
+//   The pixel under (-0.3, 1.9): centre (-0.3125, 1.9375), covered at rest but not slid (the slid quad starts at
+//   0.46875 there): nothing moving is drawn there, motion 0.
+// A velocity draw skinned at one end only -- last frame's point from the bound vertex -- would put last frame's point
+// at 0.5 (l - (w, 0)), w the tip's weight there (0.5 + 0.5 x 0.6875 = 0.84375 at y 1.6875), and read 4.25 + 4 x 0.84375
+// = 7.625 at the first pixel.
+//
+// AGAINST THE CPU SKINNER: the same draw in three poses (moved and turned, a blend, one clip), placed at (0.03, 0.02)
+// so no edge of it passes through a pixel's centre, which moved last frame by a turn of 10 degrees about z, a scale of
+// 0.9 and a step of (-0.25, 0.1) -- so its motion differs from point to point of the posed surface -- on this backend
+// and on one that refuses every skinned shader (which skins the lit and the velocity draws on the CPU, as before).
+// TOLERANCE: 0.01 of a pixel in x and in y at every pixel. The two skin the same vertices by the same matrices; they
+// differ by the rounding of two float evaluations, a few millionths of a unit -- 8 pixels a unit, so some 1e-5 of a
+// pixel -- and neither covers a pixel centre the other does not (no edge passes within that of a centre).
+//
+// Mutations: the velocity draw of a posed mesh through the plain program (its bound geometry) -> nothing moving at the
+// slid tip, 0 for (4.25, 6.75); the bones not sent to the velocity shader -> the arm collapsed to a point, 0 again;
+// last frame's point from the bound vertex -> 7.625; the velocity draw skinned on the CPU within the cap -> one CPU
+// skinning, not none.
+TEST_F(SkeletalAnimationTest, APosedDrawsMotionIsSkinnedOnTheGpuAsTheCpuSkinsIt) {
+    const BRITE::ModelHandle model = Arm();
+    const std::vector<float> slid =
+        BlurredMotion(m_backend, {ShrunkLastFrame(Draw(model, 0.0f, BRITE::ModelPose::FromClip(SLIDE, 1.0f)))});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedDraws(), 1) << "the lit draw, on the GPU";
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedVelocityDraws(), 1) << "the velocity draw, on the GPU";
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0) << "no pass skinned it on the CPU";
+    ExpectMotion(slid, 1.0f, 1.75f, 4.25f, 6.75f, "the slid tip");
+    ExpectMotion(slid, 0.0f, 0.25f, 0.25f, 0.75f, "the lower quad");
+    ExpectMotion(slid, -0.3f, 1.9f, 0.0f, 0.0f, "where the tip was at rest");
+
+    RaylibRenderBackend cpu;
+    cpu.RefuseGpuSkinningForTest();
+    const BRITE::ModelHandle onCpu =
+        cpu.LoadModel(WriteSkinnedGltf(m_folder, "arm_cpu", ArmJoints(), ArmClips()).c_str());
+    ASSERT_NE(onCpu, BRITE::NullModelHandle);
+    const float sin5 = 0.0871557f, cos5 = 0.9961947f; // a turn of 10 degrees about z: (0, 0, sin 5, cos 5)
+    const std::vector<std::pair<const char*, BRITE::ModelPose>> poses = {
+        {"moved and turned", MovedAndTurned()},
+        {"a blend", BRITE::ModelPose::FromBlend({SLIDE, 0.5f}, {LIFT, 0.25f}, 0.25f)},
+        {"one clip", BRITE::ModelPose::FromClip(SLIDE, 1.0f)},
+    };
+    for (const auto& [name, pose] : poses) {
+        BRITE::ModelDrawCommand gpuDraw = Draw(model, 0.03f, pose);
+        gpuDraw.Position.y = 0.02f;
+        gpuDraw.Previous = BRITE::Placement{{-0.22f, 0.12f, 0.0f}, {0.0f, 0.0f, sin5, cos5}, {0.9f, 0.9f, 1.0f}};
+        BRITE::ModelDrawCommand cpuDraw = gpuDraw;
+        cpuDraw.Model = onCpu;
+        const std::vector<float> gpuMotion = BlurredMotion(m_backend, {gpuDraw});
+        EXPECT_EQ(m_backend.LastPassGpuSkinnedVelocityDraws(), 1) << name;
+        EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0) << name;
+        const std::vector<float> cpuMotion = BlurredMotion(cpu, {cpuDraw});
+        EXPECT_EQ(cpu.LastPassGpuSkinnedVelocityDraws(), 0) << name << ": the refusing device skins on the CPU";
+        EXPECT_EQ(cpu.LastPassCpuSkinnings(), 1) << name << ": once, for the lit and the velocity draws";
+        // The arm's two unit squares cover 2 x 64 = 128 pixels, less what a pose folds over.
+        EXPECT_GT(Moving(cpuMotion), 60) << name << ": the CPU skinner's arm moves";
+        float largest = 0.0f;
+        for (std::size_t i = 0; i < gpuMotion.size(); i += 4)
+            largest = std::max(
+                {largest, std::fabs(gpuMotion[i] - cpuMotion[i]), std::fabs(gpuMotion[i + 1] - cpuMotion[i + 1])});
+        EXPECT_LE(largest, 0.01f) << name;
+    }
+
+    // An opted-out posed draw (MotionBlurred off) is marked exempt where its pose puts it, skinned on the GPU too: the
+    // slid tip at (1, 1.75) is marked, and the pixel the tip covers at rest, (-0.3, 1.9), is not. (Something must move
+    // for the pass to blur: a slid arm far to the left, at x -2.5, whose pixels do not reach x -0.75.)
+    BRITE::ModelDrawCommand exempt = Draw(model, 0.0f, BRITE::ModelPose::FromClip(SLIDE, 1.0f));
+    exempt.MotionBlurred = false;
+    const std::vector<float> marked =
+        BlurredMotion(m_backend, {ShrunkLastFrame(Draw(model, -2.5f, BRITE::ModelPose::FromClip(LIFT, 0.0f))), exempt});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedVelocityDraws(), 2) << "the moving arm and the exempt one, a mesh each";
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0);
+    EXPECT_EQ(marked[MotionIndex(1.0f, 1.75f) + 2], 1.0f) << "the exempt arm's slid tip is marked";
+    EXPECT_EQ(marked[MotionIndex(-0.3f, 1.9f) + 2], 0.0f) << "where its tip is at rest is not";
+    cpu.UnloadModel(onCpu);
+}
+
+// A draw's pose stays with its own velocity draw: the next draw of the same model, in the same pass or the next, is
+// skinned by its own pose alone. Each draw shrunk to half last frame about its own position d: motion 4 x (centre - d).
+//
+//   Same pass: "slide" at 1 s at d = (-1.5, 0) -- the pixel under (-0.5, 1.75), centre (-0.4375, 1.6875), is its slid
+//   tip, local (1.0625, 1.6875) as in the case above: (4.25, 6.75) -- then the turned tip (MovedAndTurned with root at
+//   rest) at d = (1.5, 0). Turned, the tip's quad is v3 (-0.25, 0.75), v2 (0.25, 1.25), v4 (-1, 1.5), v5 (-1, 0.5)
+//   (tip takes v to R(v - (0, 1)) + (0, 1), R a quarter turn, v2 and v3 half way to root's), at d: (1.25, 0.75),
+//   (1.75, 1.25), (0.5, 1.5), (0.5, 0.5). The pixel under (0.75, 1): column 36, centre x 36.5 / 8 - 3.75 = 0.8125; row
+//   32, centre y 5 - 32.5 / 8 = 0.9375; in the triangle (1.25, 0.75) (0.5, 1.5) (0.5, 0.5), which at y 0.9375 runs
+//   from 0.5 to 1.25 - 0.1875 = 1.0625. Its motion: 4 x (0.8125 - 1.5, 0.9375) = (-2.75, 3.75).
+//   Next pass: the turned tip at d = (1.5, 0) alone, after a pass that drew the slide there: (-2.75, 3.75) again.
+//
+// Mutation: the velocity draw's bones sent once and kept for every later draw (the pose kept) -> the turned draw's
+// motion drawn in the slide's pose, which does not reach (0.8125, 0.9375) (the slid lower quad starts at x 1.47 there):
+// 0, in the same pass and the next.
+TEST_F(SkeletalAnimationTest, APosesMotionDoesNotLeakIntoTheNextVelocityDraw) {
+    const BRITE::ModelHandle model = Arm();
+    BRITE::ModelPose turned = MovedAndTurned();
+    turned.Bones[0].Translation = {0.0f, 0.5f, 0.0f};
+
+    const std::vector<float> samePass =
+        BlurredMotion(m_backend, {ShrunkLastFrame(Draw(model, -1.5f, BRITE::ModelPose::FromClip(SLIDE, 1.0f))),
+                                  ShrunkLastFrame(Draw(model, 1.5f, turned))});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedVelocityDraws(), 2);
+    ExpectMotion(samePass, -0.5f, 1.75f, 4.25f, 6.75f, "the slide's tip");
+    ExpectMotion(samePass, 0.75f, 1.0f, -2.75f, 3.75f, "the turned tip, in the same pass");
+
+    BlurredMotion(m_backend, {ShrunkLastFrame(Draw(model, 1.5f, BRITE::ModelPose::FromClip(SLIDE, 1.0f)))});
+    const std::vector<float> nextPass = BlurredMotion(m_backend, {ShrunkLastFrame(Draw(model, 1.5f, turned))});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedVelocityDraws(), 1);
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0);
+    ExpectMotion(nextPass, 0.75f, 1.0f, -2.75f, 3.75f, "the turned tip, in the next pass");
+}
+
+// A model with no skin has its motion drawn exactly as before: by the same plain velocity program, whatever posed draws
+// come before it. A square (x -0.5 to 0.5, y 0 to 1 in the model) at x 2.5 that stood at x 2 last frame moved 0.5, +4
+// pixels: alone, and after a posed arm at x -2 ("lift" at 0.5 s, moving too) in the same pass, its side of the motion
+// (x from 0.75, columns 36 to 63) is the same float for float, and its middle, the pixel under (2.5, 0.5), reads (4,
+// 0).
+//
+// Mutation: the plain velocity program not put back after a skinned draw -> the square drawn by the skinned one, its
+// vertices sent to bone 1 by the attribute default (0, 0, 0, 1), which the lift moved up 0.5: the square's motion is
+// drawn half a unit higher, its side differs.
+TEST_F(SkeletalAnimationTest, AModelWithNoSkinHasItsMotionDrawnAsBeforeAfterASkinnedOne) {
+    const BRITE::ModelHandle arm = Arm();
+    BRITE::MeshData square;
+    square.Positions = {{-0.5f, 0.0f, 0.0f}, {0.5f, 0.0f, 0.0f}, {0.5f, 1.0f, 0.0f}, {-0.5f, 1.0f, 0.0f}};
+    square.Normals.assign(4, {0.0f, 0.0f, 1.0f});
+    square.Indices = {0, 1, 2, 0, 2, 3};
+    const BRITE::ModelHandle plain = m_backend.LoadModelFromMesh(square);
+    ASSERT_NE(plain, BRITE::NullModelHandle);
+    m_models.push_back(plain);
+
+    BRITE::ModelDrawCommand squareDraw = Draw(plain, 2.5f);
+    squareDraw.Previous = BRITE::Placement{{2.0f, 0.0f, 0.0f}, squareDraw.Rotation, squareDraw.Scale};
+    const BRITE::ModelDrawCommand armDraw = ShrunkLastFrame(Draw(arm, -2.0f, BRITE::ModelPose::FromClip(LIFT, 0.5f)));
+    const std::vector<float> alone = BlurredMotion(m_backend, {squareDraw});
+    const std::vector<float> after = BlurredMotion(m_backend, {armDraw, squareDraw});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedVelocityDraws(), 1);
+    ExpectMotion(alone, 2.5f, 0.5f, 4.0f, 0.0f, "the square");
+    int differing = 0;
+    for (int row = 0; row < SIZE; ++row)
+        for (int column = 36; column < SIZE; ++column)
+            for (std::size_t c = 0; c < 4; ++c) {
+                const std::size_t i = static_cast<std::size_t>(row * SIZE + column) * 4 + c;
+                differing += alone[i] != after[i];
+            }
+    EXPECT_EQ(differing, 0) << "floats of the square's motion a skinned draw before it changed";
+}
+
+// THE BONE CAP in the velocity draw, as in the lit draw (AModelOverTheBoneCapIsSkinnedOnTheCpu): the velocity shader's
+// array is boneRows[0] to boneRows[191] -- 200 of the 256 vertex uniform vectors with its two matrices -- so a model of
+// 64 bones has its motion skinned on the GPU, one of 65 on the CPU, and both move alike. Each slid ("slide" at 1 s, tip
+// moved (1, 0)) and shrunk to half last frame at the origin: the slid tip's pixel, centre (1.0625, 1.6875), reads
+// (4.25, 6.75) (the first case).
+//
+// Mutation: the cap not checked in the velocity draw (every skin's motion on the GPU) -> the 65-bone model's bones go
+// to a program whose array has no bone 64, and its meshes have no bone buffers: drawn at rest, nothing moving at the
+// slid tip.
+TEST_F(SkeletalAnimationTest, AModelOverTheBoneCapHasItsMotionSkinnedOnTheCpu) {
+    EXPECT_TRUE(m_backend.SkinnedVelocityVariantHasUniform("boneRows[191]")) << "the last row of bone 63";
+    EXPECT_FALSE(m_backend.SkinnedVelocityVariantHasUniform("boneRows[192]")) << "there is no bone 64";
+
+    auto load = [&](const char* name, int fillers) {
+        const BRITE::ModelHandle model =
+            m_backend.LoadModel(WriteSkinnedGltf(m_folder, name, ArmBelow(fillers), SlideOfTip(fillers + 1),
+                                                 static_cast<unsigned char>(fillers))
+                                    .c_str());
+        EXPECT_NE(model, BRITE::NullModelHandle);
+        m_models.push_back(model);
+        return model;
+    };
+    const BRITE::ModelHandle atCap = load("cap64", 62);
+    const BRITE::ModelHandle overCap = load("cap65", 63);
+
+    const std::vector<float> gpu =
+        BlurredMotion(m_backend, {ShrunkLastFrame(Draw(atCap, 0.0f, BRITE::ModelPose::FromClip(0, 1.0f)))});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedVelocityDraws(), 1) << "64 bones: on the GPU";
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 0);
+    ExpectMotion(gpu, 1.0f, 1.75f, 4.25f, 6.75f, "64 bones: the slid tip");
+
+    const std::vector<float> cpu =
+        BlurredMotion(m_backend, {ShrunkLastFrame(Draw(overCap, 0.0f, BRITE::ModelPose::FromClip(0, 1.0f)))});
+    EXPECT_EQ(m_backend.LastPassGpuSkinnedVelocityDraws(), 0) << "65 bones: not on the GPU";
+    EXPECT_EQ(m_backend.LastPassCpuSkinnings(), 1) << "65 bones: on the CPU, once for the lit and the velocity draws";
+    ExpectMotion(cpu, 1.0f, 1.75f, 4.25f, 6.75f, "65 bones: the slid tip");
+}
+
+// A device that refuses the velocity shader's skinned variant alone has a posed draw's motion skinned on the CPU, and
+// nothing else: its lit draw is still skinned on the GPU, the model still skins on the GPU, and the motion is the same
+// (the slid tip's (4.25, 6.75), the first case).
+//
+// Mutation: the refusal taken as a refusal of every skinned shader (GPU skinning off for good) -> the lit draw skinned
+// on the CPU, and the model no longer skins on the GPU.
+TEST_F(SkeletalAnimationTest, ARefusedVelocityShaderCostsTheVelocityDrawAlone) {
+    RaylibRenderBackend refusing;
+    refusing.RefuseSkinnedVelocityForTest();
+    const BRITE::ModelHandle model =
+        refusing.LoadModel(WriteSkinnedGltf(m_folder, "arm_refusing", ArmJoints(), ArmClips()).c_str());
+    ASSERT_NE(model, BRITE::NullModelHandle);
+    for (int pass = 0; pass < 2; ++pass) {
+        const std::vector<float> slid =
+            BlurredMotion(refusing, {ShrunkLastFrame(Draw(model, 0.0f, BRITE::ModelPose::FromClip(SLIDE, 1.0f)))});
+        EXPECT_EQ(refusing.LastPassGpuSkinnedDraws(), 1) << pass << ": the lit draw, still on the GPU";
+        EXPECT_EQ(refusing.LastPassGpuSkinnedVelocityDraws(), 0) << pass;
+        EXPECT_EQ(refusing.LastPassCpuSkinnings(), 1) << pass << ": the velocity draw, on the CPU";
+        ExpectMotion(slid, 1.0f, 1.75f, 4.25f, 6.75f, "the slid tip");
+    }
+    EXPECT_TRUE(refusing.ModelSkinsOnGpu(model));
+    EXPECT_FALSE(refusing.SkinnedVelocityVariantHasUniform("boneRows[0]")) << "refused";
+    refusing.UnloadModel(model);
+}

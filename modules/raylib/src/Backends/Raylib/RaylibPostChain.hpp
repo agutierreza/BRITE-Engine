@@ -95,13 +95,29 @@ class PostChain {
     // velocity draws: no depth test, no blending, no culling. False, nothing bound, unless PrepareMotion made the
     // targets at the scene's size.
     bool BeginMotion(std::uint64_t pass);
-    // The velocity program for the draws that follow: an instanced draw's or a model draw's, writing motion or, when
-    // `exempt`, the exempt mark (motion_velocity.fs). `depthRange`: near, far, 1 for a perspective projection.
-    void UseVelocity(bool instanced, bool exempt, const float depthRange[3]);
+    // The velocity program for the draws that follow: an instanced draw's, a model draw's or, `skinned`, a posed
+    // skinned model draw's (motion_velocity.vs, BRITE_SKINNED), writing motion or, when `exempt`, the exempt mark
+    // (motion_velocity.fs). `depthRange`: near, far, 1 for a perspective projection. `skinned` only once
+    // SkinnedVelocityReady has said yes.
+    void UseVelocity(bool instanced, bool exempt, const float depthRange[3], bool skinned = false);
+    // The skinned velocity program, compiled the first time a pass blurs a posed skinned draw: whether it can be drawn
+    // with. Motion blur does not need it -- refused (logged once), a posed draw's velocity is skinned on the CPU, as
+    // before there was this program, and every other pass keeps skinning on the GPU.
+    bool SkinnedVelocityReady();
+    // Whether the skinned velocity program has a uniform of this name (compiling it first). For tests.
+    bool SkinnedVelocityHasUniform(const char* name);
     // One mesh drawn into the velocity target through the velocity program, by its position buffer and, when it has
     // one, its 16-bit index buffer; the two matrices column-major, the draw's model-view-projection now and last frame.
     void DrawVelocity(unsigned int positions, unsigned int indices, int elements, int vertices, const float mvpNow[16],
                       const float mvpBefore[16]);
+    // The skinned program's bones for the draws that follow: `rowCount` vectors, three rows a bone (pbr.vs says how).
+    void UploadVelocityBones(const float* boneRows, int rowCount);
+    // The same draw through the skinned program: the mesh's bone index buffer (four bytes a vertex) and weight buffer
+    // (four floats a vertex) bound beside its positions, at the locations the shader reads them (7 and 8), and unbound
+    // after.
+    void DrawVelocitySkinned(unsigned int positions, unsigned int indices, int elements, int vertices,
+                             const float mvpNow[16], const float mvpBefore[16], unsigned int boneIndices,
+                             unsigned int boneWeights);
     // An instanced draw's copies, uploaded once for all its meshes: each copy's model matrix now and, `withBefore`,
     // last frame's, column-major -- 32 floats a copy, or 16 read as both. Then each mesh of it drawn once per copy
     // uploaded, through the pass's two view-projections.
@@ -135,6 +151,11 @@ class PostChain {
     }
     void RefuseMotionTargetsForTest() {
         m_refuseMotionTargetsForTest = true;
+    }
+    // For tests: the skinned velocity program refused, as on a device whose compiler refuses it. Before it is first
+    // compiled.
+    void RefuseSkinnedVelocityForTest() {
+        m_refuseSkinnedVelocityForTest = true;
     }
     // Called as every pass begins: what the last pass blurred is no longer the last pass's.
     void ForgetLastBlur() {
@@ -203,6 +224,10 @@ class PostChain {
     std::vector<std::array<int, 3>> m_motionRefused;
     bool m_motionFailureLogged = false;
     unsigned int m_velocity = 0, m_velocityInstanced = 0, m_resolve = 0, m_tiles = 0, m_gather = 0;
+    // The skinned velocity program: compiled on first use (SkinnedVelocityReady), 0 when refused.
+    unsigned int m_velocitySkinned = 0;
+    bool m_skinnedVelocityTried = false;
+    bool m_refuseSkinnedVelocityForTest = false;
     unsigned int m_velocityVao = 0, m_velocityInstances = 0;
     unsigned int m_velocityProgram = 0; // the one UseVelocity bound
     bool m_velocityWithBefore = true;   // the last upload's: each copy's matrix then, or its matrix now read twice

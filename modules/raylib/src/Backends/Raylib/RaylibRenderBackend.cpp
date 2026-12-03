@@ -683,6 +683,14 @@ bool RaylibRenderBackend::SkinnedVariantHasUniform(const char* uniformName) {
     return ::GetShaderLocation(*static_cast<::Shader*>(m_shaders[m_pbrShader]), uniformName) >= 0;
 }
 
+bool RaylibRenderBackend::SkinnedVelocityVariantHasUniform(const char* uniformName) {
+    if (!m_post)
+        m_post = std::make_shared<PostChain>();
+    if (m_refuseGpuSkinningForTest || m_refuseSkinnedVelocityForTest)
+        m_post->RefuseSkinnedVelocityForTest();
+    return m_post->SkinnedVelocityHasUniform(uniformName);
+}
+
 bool RaylibRenderBackend::SkinnedDepthVariantHasUniform(const char* uniformName) {
     if (!EnsureSkinnedDepthShader())
         return false;
@@ -782,6 +790,7 @@ void RaylibRenderBackend::SubmitRenderPass(const BRITE::RenderPass& pass) {
     m_modelDrawCalls = 0;
     m_gpuSkinnedDraws = 0;
     m_gpuSkinnedShadowDraws = 0;
+    m_gpuSkinnedVelocityDraws = 0;
     m_cpuSkinnings = 0;
     // What the last pass blurred is read back only as the last pass's.
     if (m_post)
@@ -823,6 +832,8 @@ void RaylibRenderBackend::SubmitRenderPass(const BRITE::RenderPass& pass) {
             m_post->RefuseMotionForTest();
         if (m_refuseMotionBlurTargetsForTest)
             m_post->RefuseMotionTargetsForTest();
+        if (m_refuseGpuSkinningForTest || m_refuseSkinnedVelocityForTest)
+            m_post->RefuseSkinnedVelocityForTest();
         // Its programs and its targets are made, or refused, before the pass is routed: a pass that cannot blur is
         // drawn as with motion blur off, not through the chain unblurred.
         const int tile = std::clamp(static_cast<int>(std::ceil(pass.Post.MotionBlur.MaxLength)),
@@ -1810,9 +1821,51 @@ void RaylibRenderBackend::RenderMotionBlur(const BRITE::RenderPass& pass, int ta
         return proxy;
     };
 
+    // A model draw's pose, for its velocity, as its lit draw took it (GPU SKINNING, RaylibRenderBackend.hpp): on the
+    // GPU, its bones (returned, for the skinned velocity program), worked out already for its lit draw unless another
+    // draw of the model asked since; on the CPU -- over the bone cap, or on a device that refuses the skinned velocity
+    // program, which costs this pass alone -- its vertices, into the model's buffers. The one pose skins both ends of
+    // the motion: a skinned draw is blurred by its placement only (ModelDrawCommand::Previous).
+    auto poseForVelocity = [&](const BRITE::ModelDrawCommand& cmd, std::size_t command) -> const Skin* {
+        if (ModelSkinsOnGpu(cmd.Model) && m_post->SkinnedVelocityReady() &&
+            PoseBonesForDraw(cmd.Model, cmd.Pose, command))
+            return m_skins[cmd.Model].get();
+        PoseForDraw(cmd.Model, cmd.Pose, command);
+        return nullptr;
+    };
+    // One mesh of a model draw: a mesh with bones, of a draw skinned on the GPU, through the skinned velocity program
+    // with the draw's bones (sent once a draw, for all its meshes: a program keeps its uniforms while another is
+    // bound); any other through the plain program, exactly as before. `skinnedBound`: whether the skinned program is
+    // the one bound; `bonesSent`: the draw's bones are in it.
+    auto drawModelMesh = [&](const Skin* skin, const ::Mesh& mesh, std::size_t m, const std::array<float, 16>& now,
+                             const std::array<float, 16>& was, bool exempt, bool& skinnedBound, bool& bonesSent) {
+        const bool skinned = skin != nullptr && skin->boneBuffers[m].first != 0;
+        if (skinned != skinnedBound) {
+            m_post->UseVelocity(false, exempt, depthRange, skinned);
+            skinnedBound = skinned;
+        }
+        if (!skinned) {
+            drawMesh(mesh, now, was);
+            return;
+        }
+        if (mesh.vboId == nullptr)
+            return;
+        if (!bonesSent) {
+            m_post->UploadVelocityBones(skin->rows.data(), static_cast<int>(skin->rows.size() / 4));
+            bonesSent = true;
+        }
+        ++m_gpuSkinnedVelocityDraws;
+        const unsigned int indices =
+            mesh.indices != nullptr ? mesh.vboId[RL_DEFAULT_SHADER_ATTRIB_LOCATION_INDICES] : 0;
+        m_post->DrawVelocitySkinned(mesh.vboId[RL_DEFAULT_SHADER_ATTRIB_LOCATION_POSITION], indices,
+                                    mesh.triangleCount * 3, mesh.vertexCount, now.data(), was.data(),
+                                    skin->boneBuffers[m].first, skin->boneBuffers[m].second);
+    };
+
     // The moving draws: each opaque mesh's motion, from where the draw stood to where it stands, under last frame's
     // camera and this one's.
     m_post->UseVelocity(false, false, depthRange);
+    bool skinnedBound = false;
     for (std::size_t i = 0; i < pass.ModelCommands.size(); ++i) {
         const BRITE::ModelDrawCommand& cmd = pass.ModelCommands[i];
         const ::Model* model = modelOf(cmd.Model);
@@ -1826,10 +1879,12 @@ void RaylibRenderBackend::RenderMotionBlur(const BRITE::RenderPass& pass, int ta
         const std::array<float, 16> mvpNow = Columns(::MatrixMultiply(DrawTransform(*model, cmd), viewProjectionNow));
         const std::array<float, 16> mvpBefore =
             Columns(::MatrixMultiply(DrawTransform(*model, was), viewProjectionBefore));
-        PoseForDraw(cmd.Model, cmd.Pose, i);
+        const Skin* skin = poseForVelocity(cmd, i);
+        bool bonesSent = false;
         for (int m = 0; m < model->meshCount; ++m)
             if (!translucent(cmd, *model, m))
-                drawMesh(model->meshes[m], mvpNow, mvpBefore);
+                drawModelMesh(skin, model->meshes[m], static_cast<std::size_t>(m), mvpNow, mvpBefore, false,
+                              skinnedBound, bonesSent);
     }
     m_post->UseVelocity(true, false, depthRange);
     for (std::size_t i = 0; i < pass.InstancedModelCommands.size(); ++i) {
@@ -1849,15 +1904,17 @@ void RaylibRenderBackend::RenderMotionBlur(const BRITE::RenderPass& pass, int ta
 
     // The exempt draws, over them: every mesh, opaque or translucent, marked wherever it shows.
     m_post->UseVelocity(false, true, depthRange);
+    skinnedBound = false;
     for (std::size_t i = 0; i < pass.ModelCommands.size(); ++i) {
         const BRITE::ModelDrawCommand& cmd = pass.ModelCommands[i];
         const ::Model* model = modelOf(cmd.Model);
         if (cmd.MotionBlurred || model == nullptr)
             continue;
         const std::array<float, 16> mvp = Columns(::MatrixMultiply(DrawTransform(*model, cmd), viewProjectionNow));
-        PoseForDraw(cmd.Model, cmd.Pose, i);
+        const Skin* skin = poseForVelocity(cmd, i);
+        bool bonesSent = false;
         for (int m = 0; m < model->meshCount; ++m)
-            drawMesh(model->meshes[m], mvp, mvp);
+            drawModelMesh(skin, model->meshes[m], static_cast<std::size_t>(m), mvp, mvp, true, skinnedBound, bonesSent);
     }
     m_post->UseVelocity(true, true, depthRange);
     for (std::size_t i = 0; i < pass.InstancedModelCommands.size(); ++i) {

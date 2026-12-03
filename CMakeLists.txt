@@ -397,7 +397,8 @@ precision highp sampler2DShadow;")
     # fragment stage with every combination of its features -- up to BRITE::MaxCascades shadow cascades
     # (ShadowCascades.hpp).
     set(BRITE_INSTANCED_VARIANT "#define BRITE_INSTANCED 1\n")
-    # The skinned variant of the lit and shadow-depth vertex stages: a posed skinned model, skinned in the shader.
+    # The skinned variant of the lit, shadow-depth and motion velocity vertex stages: a posed skinned model, skinned in
+    # the shader.
     set(BRITE_SKINNED_VARIANT "#define BRITE_SKINNED 1\n")
     set(BRITE_PBR_FS_VARIANTS "")
     foreach(hdr 0 1)
@@ -423,7 +424,7 @@ precision highp sampler2DShadow;")
     brite_read_shader(BRITE_AUTHORED_COLOUR_FS authored_colour.fs)
     brite_read_shader(BRITE_SHADOW_DEPTH_VS shadow_depth.vs "${BRITE_INSTANCED_VARIANT}" "${BRITE_SKINNED_VARIANT}")
     brite_read_shader(BRITE_SHADOW_DEPTH_FS shadow_depth.fs)
-    brite_read_shader(BRITE_MOTION_VELOCITY_VS motion_velocity.vs "${BRITE_INSTANCED_VARIANT}")
+    brite_read_shader(BRITE_MOTION_VELOCITY_VS motion_velocity.vs "${BRITE_INSTANCED_VARIANT}" "${BRITE_SKINNED_VARIANT}")
     brite_read_shader(BRITE_MOTION_VELOCITY_FS motion_velocity.fs)
     brite_read_shader(BRITE_MOTION_RESOLVE_FS motion_resolve.fs)
     brite_read_shader(BRITE_MOTION_TILES_FS motion_tiles.fs)
