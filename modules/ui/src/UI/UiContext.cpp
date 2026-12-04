@@ -8,6 +8,7 @@
 #include <physfs.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <map>
 #include <utility>
 
@@ -112,8 +113,11 @@ Rml::Input::KeyIdentifier KeyFor(Navigation navigation) {
     return Rml::Input::KI_UNKNOWN;
 }
 
-// A mount point as PhysicsFS gives one back: "/" for the root, otherwise no leading '/' and one on the end.
+// A mount point as PhysicsFS gives one back: "/" for the root, otherwise no leading '/', each run of '/' squeezed to
+// one (as its own path sanitising does), and one '/' on the end.
 std::string AsMountPoint(std::string point) {
+    point.erase(std::unique(point.begin(), point.end(), [](char a, char b) { return a == '/' && b == '/'; }),
+                point.end());
     point.erase(0, point.find_first_not_of('/'));
     if (point.empty())
         return "/";

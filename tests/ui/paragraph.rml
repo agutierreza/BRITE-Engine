@@ -1,0 +1,18 @@
+<rml>
+<head>
+    <title>paragraph</title>
+    <!-- UiDocumentTests: a paragraph too narrow for its words, so it wraps onto three lines. -->
+    <link type="text/rcss" href="layout.rcss"/>
+    <style>
+        #paragraph {
+            position: absolute;
+            left: 40dp;
+            top: 40dp;
+            width: 100dp;
+        }
+    </style>
+</head>
+<body>
+    <div id="paragraph">first line second line third line</div>
+</body>
+</rml>

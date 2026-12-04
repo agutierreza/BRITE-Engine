@@ -282,9 +282,11 @@ TEST_F(UiDocument, DocumentsAreReadThroughPhysicsFsAlone) {
 // nothing -- and mounts the font folder, which is new. When that Context, the last, closes, the font folder it mounted
 // goes, and tests/ui stays mounted at "outside" (PhysicsFS gives a mount point back with a '/' on the end), its swatch
 // still found there. The Context asked for tests/ui at "fixture", where nothing appears, so the log says where it is,
-// once; asked for it again at "outside" -- where it is -- it says nothing, and the new font folder says nothing.
+// once; asked for it again at "outside" -- where it is -- it says nothing, nor at "//outside//", which PhysicsFS reads
+// as "outside" (it drops leading '/' and squeezes doubled ones), and the new font folder says nothing.
 // Mutation: every successful Mount recorded (the check for a mount already there skipped) -> tests/ui unmounted with
-// the Context, red. Mutation: the warning dropped -> no line, red.
+// the Context, red. Mutation: the warning dropped -> no line, red. Mutation: doubled '/' not squeezed -> a second
+// line, for "outside//", red.
 TEST_F(UiDocument, AMountFoundAlreadyThereOutlivesTheLastContext) {
     // Started here when no one else has, as an application (or its save store) would; stopped here only if so.
     const bool startedHere = PHYSFS_isInit() == 0;
@@ -308,6 +310,7 @@ TEST_F(UiDocument, AMountFoundAlreadyThereOutlivesTheLastContext) {
         LogCapture log;
         ASSERT_TRUE(ui->Mount(BRITE_TEST_UI_DIR, "fixture"));
         ASSERT_TRUE(ui->Mount(BRITE_TEST_UI_DIR, "outside"));
+        ASSERT_TRUE(ui->Mount(BRITE_TEST_UI_DIR, "//outside//"));
         ASSERT_TRUE(ui->Mount(BRITE_TEST_FONT_DIR, "fonts"));
         EXPECT_EQ(log.Count("is mounted already"), 1);
         EXPECT_EQ(log.Count("is mounted already, at 'outside/'; it stays there, and nothing appears at 'fixture/'"), 1);
@@ -502,6 +505,47 @@ TEST_F(UiDocument, TextIsQuadsOnTheFontAtlas) {
         EXPECT_EQ(geometry.indices.size(), 42u);
     }
     EXPECT_EQ(textured, 1);
+}
+
+// A WRAPPED PARAGRAPH draws every one of its lines. paragraph.rml's #paragraph is 100dp wide at (40, 40) dp, in the
+// 16 px font of layout.rcss (each advance 8 px, as above) -- 12.5 advances a line -- holding "first line second line
+// third line": "first line" is 10 advances, 80 px, and " second" would make it 17, 136 > 100, so it breaks there;
+// "second line" is 11, 88 px, and " third" would make 17; "third line" is 10. Three lines, whose glyphs that show
+// (a space has no quad) are 9, 10 and 9: 28 quads, 112 vertices and 168 indices, in one draw on the atlas.
+// layout.rcss's line-height is 20dp, and the face's ascent and descent span one em, 16 px, inside it, so each line box
+// is 20 px high and the paragraph 3 x 20 = 60. A line's baseline is 2 px of half-leading and the 13.09 px ascent
+// (1675 x 16 / 2048) below its top, and no glyph reaches above the ascent or below the 2.91 px descent, so every quad
+// of line i (0, 1, 2) lies between y = 40 + 20i and 40 + 20i + 20: its top row says which line it is on.
+// Mutation: the mesh list cleared before each line -> only the last line's 9 quads, red.
+TEST_F(UiDocument, AWrappedParagraphDrawsEveryLine) {
+    Make(1280, 720);
+    const DocumentHandle document = Shown("fixture/paragraph.rml");
+    const Box paragraph = BoxOf(document, "paragraph");
+    EXPECT_FLOAT_EQ(paragraph.X, 40.0f);
+    EXPECT_FLOAT_EQ(paragraph.Y, 40.0f);
+    EXPECT_FLOAT_EQ(paragraph.Width, 100.0f);
+    EXPECT_FLOAT_EQ(paragraph.Height, 60.0f);
+
+    BRITE::RenderPass pass;
+    ui->Render(pass);
+    int textured = 0;
+    std::map<int, int> quadsOnLine;
+    for (const BRITE::Geometry2DDrawCommand& draw : pass.Geometry2DCommands) {
+        if (draw.Texture == BRITE::NullTextureHandle)
+            continue;
+        ++textured;
+        ASSERT_EQ(backend.geometries.count(draw.Geometry), 1u);
+        const KeepingBackend::Geometry& geometry = backend.geometries.at(draw.Geometry);
+        EXPECT_EQ(geometry.vertices.size(), 112u);
+        EXPECT_EQ(geometry.indices.size(), 168u);
+        // Four vertices a quad, its top-left first.
+        for (std::size_t v = 0; v + 3 < geometry.vertices.size(); v += 4) {
+            const float top = geometry.vertices[v].Position.y + draw.Translation.y;
+            ++quadsOnLine[static_cast<int>(std::floor((top - 40.0f) / 20.0f))];
+        }
+    }
+    EXPECT_EQ(textured, 1);
+    EXPECT_EQ(quadsOnLine, (std::map<int, int>{{0, 9}, {1, 10}, {2, 9}}));
 }
 
 // CLIPPING. #clip (layout.rcss) is a 50 x 30 dp window at (20, 300) dp with overflow: hidden over a 200 x 100 dp red

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 
 namespace BRITE::UI::Detail {
 
@@ -317,12 +318,18 @@ int FontEngine::GenerateString(Rml::RenderManager& render_manager, Rml::FontFace
                                Rml::ColourbPremultiplied colour, float, const Rml::TextShapingContext& context,
                                Rml::TexturedMeshList& mesh_list) {
     Face& face = *reinterpret_cast<Face*>(face_handle);
-    mesh_list.clear();
-    mesh_list.emplace_back();
-    Rml::TexturedMesh& out = mesh_list[0];
-    out.texture = face.texture.GetTexture(render_manager);
-    out.mesh.vertices.reserve(string.size() * 4);
-    out.mesh.indices.reserve(string.size() * 6);
+    // RmlUi calls this once per line of a text element, every line into the same list, and makes one geometry of each
+    // mesh in it (its own engine keeps one mesh per texture and appends to it). So a line is appended to the mesh that
+    // already draws from this face's atlas, or to a new one if none does -- never put in place of the lines before it.
+    const Rml::Texture texture = face.texture.GetTexture(render_manager);
+    auto found = std::find_if(mesh_list.begin(), mesh_list.end(),
+                              [&](const Rml::TexturedMesh& m) { return m.texture == texture; });
+    if (found == mesh_list.end()) {
+        mesh_list.emplace_back();
+        found = std::prev(mesh_list.end());
+        found->texture = texture;
+    }
+    Rml::TexturedMesh& out = *found;
     // Whole pixels: the atlas holds each glyph at 1:1, so a glyph drawn on the pixel grid samples its texels exactly.
     const float baseX = std::round(position.x), baseY = std::round(position.y);
     int pen = 0;
