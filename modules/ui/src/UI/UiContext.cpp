@@ -112,6 +112,16 @@ Rml::Input::KeyIdentifier KeyFor(Navigation navigation) {
     return Rml::Input::KI_UNKNOWN;
 }
 
+// A mount point as PhysicsFS gives one back: "/" for the root, otherwise no leading '/' and one on the end.
+std::string AsMountPoint(std::string point) {
+    point.erase(0, point.find_first_not_of('/'));
+    if (point.empty())
+        return "/";
+    if (point.back() != '/')
+        point += '/';
+    return point;
+}
+
 } // namespace
 
 struct Context::Impl {
@@ -198,14 +208,20 @@ bool Context::Mount(const std::string& folderOrArchive, const std::string& mount
     }
     // Already mounted -- by the application, or by another module -- PhysicsFS succeeds and adds nothing, and that
     // mount is not the module's to take down: only what this call adds is recorded, to be unmounted with the last
-    // Context.
-    const bool mountedAlready = PHYSFS_getMountPoint(folderOrArchive.c_str()) != nullptr;
+    // Context. It stays where it was mounted, so a different mount point asked for finds nothing there, and the log
+    // says so.
+    const char* found = PHYSFS_getMountPoint(folderOrArchive.c_str());
+    const bool mountedAlready = found != nullptr;
+    const std::string foundAt = mountedAlready ? AsMountPoint(found) : std::string();
     if (PHYSFS_mount(folderOrArchive.c_str(), mountPoint.empty() ? nullptr : mountPoint.c_str(), 1) == 0) {
         spdlog::error("UI: cannot mount '{}' ({})", folderOrArchive, PHYSFS_getErrorByCode(PHYSFS_getLastErrorCode()));
         return false;
     }
     if (!mountedAlready)
         TheRuntime().mounted.push_back(folderOrArchive);
+    else if (foundAt != AsMountPoint(mountPoint))
+        spdlog::warn("UI: '{}' is mounted already, at '{}'; it stays there, and nothing appears at '{}'",
+                     folderOrArchive, foundAt, AsMountPoint(mountPoint));
     return true;
 }
 

@@ -98,6 +98,8 @@ class Context {
 
     /// Mounts a folder or an archive (a .zip such as assets.pak) at `mountPoint` ("" is the root), read-only, after
     /// whatever is mounted already. False, logged, if PhysicsFS refused it. Unmounted when the last Context goes.
+    /// A path mounted already, by anyone else, is neither moved nor unmounted (true; a warning if `mountPoint` differs
+    /// from where it is); a path the UI mounted first is still taken down by the last Context.
     bool Mount(const std::string& folderOrArchive, const std::string& mountPoint = "");
     /// Reads a TrueType file; its family, weight and style come from its own tables, and a stylesheet names it by
     /// that family (font-family, font-weight, font-style). False, logged, if it could not be read.

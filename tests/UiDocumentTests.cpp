@@ -281,9 +281,10 @@ TEST_F(UiDocument, DocumentsAreReadThroughPhysicsFsAlone) {
 // itself, at "outside", before any Context; a Context then mounts tests/ui again -- PhysicsFS says yes and adds
 // nothing -- and mounts the font folder, which is new. When that Context, the last, closes, the font folder it mounted
 // goes, and tests/ui stays mounted at "outside" (PhysicsFS gives a mount point back with a '/' on the end), its swatch
-// still found there.
+// still found there. The Context asked for tests/ui at "fixture", where nothing appears, so the log says where it is,
+// once; asked for it again at "outside" -- where it is -- it says nothing, and the new font folder says nothing.
 // Mutation: every successful Mount recorded (the check for a mount already there skipped) -> tests/ui unmounted with
-// the Context, red.
+// the Context, red. Mutation: the warning dropped -> no line, red.
 TEST_F(UiDocument, AMountFoundAlreadyThereOutlivesTheLastContext) {
     // Started here when no one else has, as an application (or its save store) would; stopped here only if so.
     const bool startedHere = PHYSFS_isInit() == 0;
@@ -303,8 +304,14 @@ TEST_F(UiDocument, AMountFoundAlreadyThereOutlivesTheLastContext) {
 
     ui = std::make_unique<Context>(backend, 1280, 720);
     ASSERT_TRUE(ui->IsReady());
-    ASSERT_TRUE(ui->Mount(BRITE_TEST_UI_DIR, "fixture"));
-    ASSERT_TRUE(ui->Mount(BRITE_TEST_FONT_DIR, "fonts"));
+    {
+        LogCapture log;
+        ASSERT_TRUE(ui->Mount(BRITE_TEST_UI_DIR, "fixture"));
+        ASSERT_TRUE(ui->Mount(BRITE_TEST_UI_DIR, "outside"));
+        ASSERT_TRUE(ui->Mount(BRITE_TEST_FONT_DIR, "fonts"));
+        EXPECT_EQ(log.Count("is mounted already"), 1);
+        EXPECT_EQ(log.Count("is mounted already, at 'outside/'; it stays there, and nothing appears at 'fixture/'"), 1);
+    }
     ui.reset();
 
     ASSERT_NE(PHYSFS_isInit(), 0);

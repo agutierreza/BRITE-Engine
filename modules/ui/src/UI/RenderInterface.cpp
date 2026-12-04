@@ -73,13 +73,13 @@ Rml::TextureHandle RenderInterface::LoadTexture(Rml::Vector2i& dimensions, const
     files->Close(handle);
     const std::size_t dot = source.rfind('.');
     if (read != bytes.size() || bytes.empty() || dot == Rml::String::npos) {
-        Rml::Log::Message(Rml::Log::LT_WARNING, "UI: could not read the image '%s'", source.c_str());
+        Rml::Log::Message(Rml::Log::LT_WARNING, "could not read the image '%s'", source.c_str());
         return 0;
     }
     const std::string extension = source.substr(dot);
     ::Image image = ::LoadImageFromMemory(extension.c_str(), bytes.data(), static_cast<int>(bytes.size()));
     if (image.data == nullptr) {
-        Rml::Log::Message(Rml::Log::LT_WARNING, "UI: could not decode the image '%s'", source.c_str());
+        Rml::Log::Message(Rml::Log::LT_WARNING, "could not decode the image '%s'", source.c_str());
         return 0;
     }
     // A compressed image (a DDS, say) is not converted -- raylib converts only between uncompressed formats -- and
