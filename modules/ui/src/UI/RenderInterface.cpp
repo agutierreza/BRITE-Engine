@@ -82,7 +82,15 @@ Rml::TextureHandle RenderInterface::LoadTexture(Rml::Vector2i& dimensions, const
         Rml::Log::Message(Rml::Log::LT_WARNING, "UI: could not decode the image '%s'", source.c_str());
         return 0;
     }
+    // A compressed image (a DDS, say) is not converted -- raylib converts only between uncompressed formats -- and
+    // keeps its smaller buffer, so it is refused here rather than read as width x height texels.
     ::ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    if (image.format != PIXELFORMAT_UNCOMPRESSED_R8G8B8A8) {
+        Rml::Log::Message(Rml::Log::LT_WARNING, "the image '%s' is compressed; the UI reads only uncompressed images",
+                          source.c_str());
+        ::UnloadImage(image);
+        return 0;
+    }
     const int width = image.width, height = image.height;
     const std::size_t texels = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
     std::vector<BRITE::Color> pixels(texels);

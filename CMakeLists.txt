@@ -145,11 +145,12 @@ if(BRITE_BUILD_RAYLIB OR BRITE_BUILD_PERSISTENCE OR BRITE_BUILD_CONTENT)
 endif()
 
 if(BRITE_BUILD_PERSISTENCE OR BRITE_BUILD_UI)
-    # PhysicsFS -- the persistence module's files, and every file the UI module reads -- pinned to one commit: a branch's archive is a moving target, and a clean configure would build whatever
-    # upstream held that day. Not to its newest release, release-3.2.0: its cmake_minimum_required(VERSION 3.0) is
-    # refused by CMake 4 ("Compatibility with CMake < 3.5 has been removed"). This is main as of 2026-10-26 -- the
-    # 3.3.0 line every build until now compiled, since it fetched main -- whose own minimum is 3.5...4.0. The hash makes
-    # the archive itself the pin: a different download stops the configure rather than building something else.
+    # PhysicsFS -- the persistence module's files, and every file the UI module reads -- pinned to one commit: a
+    # branch's archive is a moving target, and a clean configure would build whatever upstream held that day. Not to
+    # its newest release, release-3.2.0: its cmake_minimum_required(VERSION 3.0) is refused by CMake 4 ("Compatibility
+    # with CMake < 3.5 has been removed"). This is main as of 2026-10-26 -- the 3.3.0 line every build until now
+    # compiled, since it fetched main -- whose own minimum is 3.5...4.0. The hash makes the archive itself the pin: a
+    # different download stops the configure rather than building something else.
     FetchContent_Declare(
         physfs
         URL https://github.com/icculus/physfs/archive/c30aa9086d4caf7548ee76655376aa7aa9098ffc.tar.gz
@@ -183,6 +184,7 @@ if(BRITE_BUILD_UI)
     endif()
     set(BUILD_SHARED_LIBS OFF)
     FetchContent_MakeAvailable(rmlui)
+    set_target_properties(rmlui_debugger PROPERTIES EXCLUDE_FROM_ALL TRUE) # its debugger: built only if linked
     if(DEFINED BRITE_SAVED_BUILD_SHARED_LIBS)
         set(BUILD_SHARED_LIBS "${BRITE_SAVED_BUILD_SHARED_LIBS}")
         unset(BRITE_SAVED_BUILD_SHARED_LIBS)
@@ -744,7 +746,8 @@ if(BRITE_BUILD_TESTS)
         add_custom_target(BRITETestUiPak DEPENDS "${BRITE_TEST_UI_PAK}")
         add_dependencies(BRITETests BRITETestUiPak)
         set_source_files_properties(tests/UiDocumentTests.cpp PROPERTIES COMPILE_DEFINITIONS
-            "BRITE_TEST_UI_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/ui\";BRITE_TEST_FONT_DIR=\"${raylib_SOURCE_DIR}/examples/text/resources\";BRITE_TEST_UI_PAK=\"${BRITE_TEST_UI_PAK}\"")
+            "BRITE_TEST_UI_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/ui\";BRITE_TEST_FONT_DIR=\"${raylib_SOURCE_DIR}/examples/text/resources\";BRITE_TEST_UI_PAK=\"${BRITE_TEST_UI_PAK}\""
+            INCLUDE_DIRECTORIES "${physfs_SOURCE_DIR}/src") # PhysicsFS itself, to mount as an application would
     endif()
     if(WIN32)
         # ProfilerLifetimeTests finds its own profiler's port in the table of listening sockets.

@@ -25,7 +25,6 @@
 #include "HiddenWindowScene.hpp"
 #include "LogCapture.hpp"
 
-#include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>

@@ -21,7 +21,8 @@ struct Runtime {
     int users = 0;
     bool ready = false;
     bool ownsPhysfs = false;
-    std::vector<std::string> mounted; // what the module mounted itself, unmounted with the last Context
+    // What the module mounted itself, unmounted with the last Context -- never a mount it found already there.
+    std::vector<std::string> mounted;
     int contextsMade = 0;
     Detail::SystemInterface system;
     Detail::FileInterface files;
@@ -195,11 +196,16 @@ bool Context::Mount(const std::string& folderOrArchive, const std::string& mount
         spdlog::error("UI: cannot mount '{}': PhysicsFS is not started", folderOrArchive);
         return false;
     }
+    // Already mounted -- by the application, or by another module -- PhysicsFS succeeds and adds nothing, and that
+    // mount is not the module's to take down: only what this call adds is recorded, to be unmounted with the last
+    // Context.
+    const bool mountedAlready = PHYSFS_getMountPoint(folderOrArchive.c_str()) != nullptr;
     if (PHYSFS_mount(folderOrArchive.c_str(), mountPoint.empty() ? nullptr : mountPoint.c_str(), 1) == 0) {
         spdlog::error("UI: cannot mount '{}' ({})", folderOrArchive, PHYSFS_getErrorByCode(PHYSFS_getLastErrorCode()));
         return false;
     }
-    TheRuntime().mounted.push_back(folderOrArchive);
+    if (!mountedAlready)
+        TheRuntime().mounted.push_back(folderOrArchive);
     return true;
 }
 

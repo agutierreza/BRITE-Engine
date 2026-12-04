@@ -16,6 +16,7 @@
 // Beside each case is the mutation that turns it red; each was run once.
 
 #include "LogCapture.hpp"
+#include "ScratchFolder.hpp"
 #include "ScriptedFrames.hpp"
 
 #include <Backends/IInputBackend.hpp>
@@ -25,8 +26,11 @@
 #include <UI/UiContext.hpp>
 #include <entt/entt.hpp>
 #include <gtest/gtest.h>
+#include <physfs.h>
 
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <set>
@@ -38,6 +42,7 @@
 #endif
 
 using BRITE::Test::LogCapture;
+using BRITE::Test::ScratchFolder;
 using BRITE::UI::Box;
 using BRITE::UI::Context;
 using BRITE::UI::DocumentHandle;
@@ -171,6 +176,40 @@ class PressingInputBackend : public BRITE::Backends::IInputBackend {
     }
 };
 
+/// Points the InputManager at no backend when it goes: a case that points it at a backend on its own stack declares
+/// one after that backend, so no later suite finds it pointing at a backend that is gone.
+struct InputManagerReset {
+    InputManagerReset() = default;
+    InputManagerReset(const InputManagerReset&) = delete;
+    InputManagerReset& operator=(const InputManagerReset&) = delete;
+    ~InputManagerReset() {
+        BRITE::InputManager::Initialize(nullptr);
+    }
+};
+
+/// A 4 x 4 DDS file, worked out from the format: "DDS ", then a 124-byte header of 31 little-endian 32-bit words --
+/// word 0 its size, 124; words 2 and 3 the height and width, 4 and 4; word 4 the data's size; word 18 (byte 72) the
+/// pixel format's own size, 32; word 19 its flags, 0x41 (RGB with alpha) or 0x04 (a FourCC); word 20 the FourCC,
+/// "DXT1" read as a little-endian word, 0x31545844; word 21 the bits per texel, 32 when uncompressed -- then the data.
+/// Uncompressed, 4 x 4 texels of 4 bytes are 64 bytes; DXT1 packs all 16 texels into one 8-byte block.
+std::string Dds(bool compressed) {
+    std::array<std::uint32_t, 31> header{};
+    header[0] = 124;
+    header[2] = 4;
+    header[3] = 4;
+    header[4] = compressed ? 8 : 64;
+    header[18] = 32;
+    header[19] = compressed ? 0x04 : 0x41;
+    header[20] = compressed ? 0x31545844 : 0;
+    header[21] = compressed ? 0 : 32;
+    std::string bytes = "DDS ";
+    for (const std::uint32_t word : header)
+        for (int shift = 0; shift < 32; shift += 8)
+            bytes.push_back(static_cast<char>((word >> shift) & 0xff));
+    bytes.append(compressed ? 8 : 64, static_cast<char>(0x7f));
+    return bytes;
+}
+
 } // namespace
 
 // THE LAYOUT, at dp 1 (1280 x 720) and dp 2 (2560 x 1440), and at 1080 lines with the reference height set to 1080.
@@ -238,6 +277,83 @@ TEST_F(UiDocument, DocumentsAreReadThroughPhysicsFsAlone) {
     EXPECT_GE(log.Count("UI: Unable to open file"), 1);
 }
 
+// MOUNTS the module did not make are not its to take down. The application starts PhysicsFS and mounts tests/ui
+// itself, at "outside", before any Context; a Context then mounts tests/ui again -- PhysicsFS says yes and adds
+// nothing -- and mounts the font folder, which is new. When that Context, the last, closes, the font folder it mounted
+// goes, and tests/ui stays mounted at "outside" (PhysicsFS gives a mount point back with a '/' on the end), its swatch
+// still found there.
+// Mutation: every successful Mount recorded (the check for a mount already there skipped) -> tests/ui unmounted with
+// the Context, red.
+TEST_F(UiDocument, AMountFoundAlreadyThereOutlivesTheLastContext) {
+    // Started here when no one else has, as an application (or its save store) would; stopped here only if so.
+    const bool startedHere = PHYSFS_isInit() == 0;
+    if (startedHere)
+        ASSERT_NE(PHYSFS_init(nullptr), 0);
+    struct Outside {
+        bool startedHere;
+        ~Outside() {
+            if (PHYSFS_isInit() == 0)
+                return;
+            PHYSFS_unmount(BRITE_TEST_UI_DIR);
+            if (startedHere)
+                PHYSFS_deinit();
+        }
+    } outside{startedHere};
+    ASSERT_NE(PHYSFS_mount(BRITE_TEST_UI_DIR, "outside", 1), 0);
+
+    ui = std::make_unique<Context>(backend, 1280, 720);
+    ASSERT_TRUE(ui->IsReady());
+    ASSERT_TRUE(ui->Mount(BRITE_TEST_UI_DIR, "fixture"));
+    ASSERT_TRUE(ui->Mount(BRITE_TEST_FONT_DIR, "fonts"));
+    ui.reset();
+
+    ASSERT_NE(PHYSFS_isInit(), 0);
+    const char* mountPoint = PHYSFS_getMountPoint(BRITE_TEST_UI_DIR);
+    ASSERT_NE(mountPoint, nullptr);
+    EXPECT_STREQ(mountPoint, "outside/");
+    EXPECT_NE(PHYSFS_exists("outside/swatch.rml"), 0);
+    EXPECT_EQ(PHYSFS_getMountPoint(BRITE_TEST_FONT_DIR), nullptr);
+}
+
+// IMAGES the UI cannot read are refused, never read past their end. Two 4 x 4 DDS images made here byte by byte
+// (Dds, above), each the one <img> of a page. The uncompressed one raylib hands over as RGBA8, and the backend
+// receives a 4 x 4 texture. The DXT1 one raylib cannot convert -- it converts only between uncompressed formats -- so
+// it keeps its 8-byte block, which read as 4 x 4 RGBA8 texels would be 64 bytes: it makes no texture, and the UI's
+// log says why, once.
+// Mutation: the format left unchecked after the conversion -> the copy reads 56 bytes past the block (a sanitizer
+// build stops there) and the compressed image becomes a second 4 x 4 texture, red.
+TEST_F(UiDocument, ACompressedImageIsRefused) {
+    ScratchFolder folder{"ui_images"};
+    folder.Write("plain.dds", Dds(false));
+    folder.Write("packed.dds", Dds(true));
+    // A page needs its <head>: RmlUi learns where a document came from -- what its <img> paths are relative to -- as
+    // the head closes.
+    for (const char* name : {"plain", "packed"})
+        folder.Write(std::string(name) + ".rml",
+                     "<rml><head></head><body><img src=\"" + std::string(name) + ".dds\"/></body></rml>");
+    Make(1280, 720);
+    ASSERT_TRUE(ui->Mount(folder.path.string(), "images"));
+    auto fourByFour = [&] {
+        int count = 0;
+        for (const auto& [texture, size] : backend.textures)
+            count += size.width == 4 && size.height == 4 ? 1 : 0;
+        return count;
+    };
+    auto drawn = [&](const std::string& path) {
+        Shown(path);
+        BRITE::RenderPass pass;
+        ui->Render(pass);
+    };
+
+    drawn("images/plain.rml");
+    EXPECT_EQ(fourByFour(), 1);
+    LogCapture log;
+    drawn("images/packed.rml");
+    EXPECT_EQ(fourByFour(), 1);
+    EXPECT_EQ(log.Count("UI: the image 'images/packed.dds' is compressed"), 1);
+    ui.reset(); // before its folder goes
+}
+
 // NAVIGATION, fed from the client's own actions. cards.rml has two cards side by side, #left marked autofocus. Shown,
 // the document takes the focus at #left. The action bound to Right, pressed, moves it to #right -- the nearest card to
 // the right (nav: auto); Confirm clicks the focused card, whose data-event-click calls choose('right'); Back sends a
@@ -248,6 +364,7 @@ TEST_F(UiDocument, NavigationFromActionsMovesTheFocusAndConfirmClicksIt) {
     PressingInputBackend input;
     entt::dispatcher dispatcher;
     BRITE::InputManager::Initialize(&input);
+    const InputManagerReset reset; // before `input` goes, even when an assertion ends the case early
     using BRITE::KeyCode;
     BRITE::InputManager::BindAction(MenuAction::Up, KeyCode::Up);
     BRITE::InputManager::BindAction(MenuAction::Down, KeyCode::Down);
@@ -300,7 +417,6 @@ TEST_F(UiDocument, NavigationFromActionsMovesTheFocusAndConfirmClicksIt) {
 
     ui->Hide(cards);
     EXPECT_FALSE(ui->IsShown(cards));
-    BRITE::InputManager::Initialize(nullptr);
 }
 
 // DATA. #label shows the data model's "label" and is as wide as it: at 16 px each character 8 wide (as above). "Go"
