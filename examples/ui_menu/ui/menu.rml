@@ -1,0 +1,17 @@
+<rml>
+<head>
+    <title>menu</title>
+    <link type="text/rcss" href="menu.rcss"/>
+</head>
+<body data-model="menu">
+    <div id="panel" data-event-back="quit()">
+        <div id="title">{{title}}</div>
+        <div id="choices">
+            <div id="first" class="choice" autofocus="" data-event-click="choose('first')">First</div>
+            <div id="second" class="choice" data-event-click="choose('second')">Second</div>
+            <div id="quit" class="choice" data-event-click="quit()">Quit</div>
+        </div>
+        <div id="status">Chosen: {{chosen}}</div>
+    </div>
+</body>
+</rml>

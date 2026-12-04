@@ -11,7 +11,7 @@
 
 #if !defined(BRITE_TEST_MODULE_RAYLIB) || !defined(BRITE_TEST_MODULE_BOX2D) || !defined(BRITE_TEST_MODULE_BOX3D) ||    \
     !defined(BRITE_TEST_MODULE_AUDIO) || !defined(BRITE_TEST_MODULE_PERSISTENCE) ||                                    \
-    !defined(BRITE_TEST_MODULE_DEBUG_UI) || !defined(BRITE_TEST_MODULE_CONTENT)
+    !defined(BRITE_TEST_MODULE_DEBUG_UI) || !defined(BRITE_TEST_MODULE_CONTENT) || !defined(BRITE_TEST_MODULE_UI)
 #error "CMakeLists.txt defines BRITE_TEST_MODULE_* for this file"
 #endif
 
@@ -88,6 +88,16 @@ constexpr bool RAYLIB_CONTENT_HEADER = true;
 #else
 constexpr bool RAYLIB_CONTENT_HEADER = false;
 #endif
+#if __has_include(<UI/UiContext.hpp>)
+constexpr bool UI_MODULE_HEADER = true;
+#else
+constexpr bool UI_MODULE_HEADER = false;
+#endif
+#if __has_include(<RmlUi/Core.h>)
+constexpr bool RMLUI_HEADER = true;
+#else
+constexpr bool RMLUI_HEADER = false;
+#endif
 #if __has_include(<rlImGui.h>)
 constexpr bool RLIMGUI_HEADER = true;
 #else
@@ -123,4 +133,9 @@ TEST(ModuleBoundary, EachModulesHeadersAreOnTheIncludePathExactlyWhenItIsBuilt) 
     // The raylib routing's header is in the raylib module's include root, so it is reachable with raylib on; it is
     // compiled -- and usable -- only with the content module too, which is what its own header includes.
     EXPECT_EQ(RAYLIB_CONTENT_HEADER, BRITE_TEST_MODULE_RAYLIB != 0);
+
+    // The UI module's own header exactly when it is built; RmlUi's NEVER -- it is the module's private dependency, so
+    // no RmlUi type reaches a consumer: were BRITEUi to link RmlUi::Core PUBLIC, its header would be reachable here.
+    EXPECT_EQ(UI_MODULE_HEADER, BRITE_TEST_MODULE_UI != 0);
+    EXPECT_FALSE(RMLUI_HEADER);
 }

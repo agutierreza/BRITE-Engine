@@ -23,6 +23,7 @@
 // Beside each case is the mutation that turns it red.
 
 #include "HiddenWindowScene.hpp"
+#include "LogCapture.hpp"
 
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
@@ -64,32 +65,8 @@ Red RedOf(const std::vector<float>& rgba) {
     return red;
 }
 
-// Every line logged through the default logger while it lives, counted by what it says.
-class LogCapture {
-  public:
-    LogCapture() : m_sink(std::make_shared<spdlog::sinks::ostream_sink_mt>(m_lines)) {
-        spdlog::default_logger()->sinks().push_back(m_sink);
-    }
-    ~LogCapture() {
-        auto& sinks = spdlog::default_logger()->sinks();
-        sinks.erase(std::remove(sinks.begin(), sinks.end(), m_sink), sinks.end());
-    }
-    LogCapture(const LogCapture&) = delete;
-    LogCapture& operator=(const LogCapture&) = delete;
-    int Count(const std::string& text) {
-        m_sink->flush();
-        std::istringstream lines(m_lines.str());
-        int count = 0;
-        for (std::string line; std::getline(lines, line);)
-            if (line.find(text) != std::string::npos)
-                ++count;
-        return count;
-    }
-
-  private:
-    std::ostringstream m_lines; // before the sink, which writes into it
-    std::shared_ptr<spdlog::sinks::ostream_sink_mt> m_sink;
-};
+// Every line logged through the default logger while it lives, counted by what it says (LogCapture.hpp).
+using BRITE::Test::LogCapture;
 
 // The device's most samples capped for as long as it lives (RaylibRenderBackend::CapMostSamplesForTest), and lifted.
 struct MostSamplesCap {

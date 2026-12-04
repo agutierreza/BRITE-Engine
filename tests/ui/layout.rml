@@ -1,0 +1,11 @@
+<rml>
+<head>
+    <title>layout</title>
+    <!-- UiDocumentTests: boxes at two dp ratios, a measured word, and a box whose overflow is clipped. -->
+    <link type="text/rcss" href="layout.rcss"/>
+</head>
+<body>
+    <div id="panel"><span id="word">BRITE UI</span></div>
+    <div id="clip"><div id="inner"></div></div>
+</body>
+</rml>

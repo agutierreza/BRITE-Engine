@@ -18,6 +18,7 @@ if(NOT TARGET BRITE::Raylib)
     set(BRITE_BUILD_PERSISTENCE OFF)
     set(BRITE_BUILD_CONTENT OFF)
     set(BRITE_BUILD_DEBUG_UI OFF)
+    set(BRITE_BUILD_UI OFF)
 
     add_subdirectory("${BRITE_DIR}" brite)
 endif()

@@ -4,6 +4,8 @@
 #include "MeshData.hpp"
 #include "ModelPose.hpp"
 #include "RenderPass.hpp"
+#include <cstdint>
+#include <span>
 #include <vector>
 
 namespace BRITE {
@@ -108,6 +110,38 @@ class IRenderBackend {
 
     virtual BRITE::TextureHandle LoadTexture(const char* fileName) = 0;
     virtual void UnloadTexture(BRITE::TextureHandle texture) = 0;
+
+    // 2D GEOMETRY and textures made in memory -- resources only: drawing them is RenderPass::Geometry2DCommands.
+    //
+    // A 2D geometry kept for Geometry2DDrawCommand: indexed triangles, three indices each, every index below the
+    // vertex count. NullGeometry2DHandle, and a log line saying why, when the data is malformed -- or when the backend
+    // cannot, which is what this default does, so that an implementation written before it existed still builds.
+    // Unloaded with UnloadGeometry2D.
+    virtual BRITE::Geometry2DHandle LoadGeometry2D(std::span<const BRITE::Vertex2D> vertices,
+                                                   std::span<const std::uint32_t> indices) {
+        (void)vertices;
+        (void)indices;
+        return BRITE::NullGeometry2DHandle;
+    }
+    virtual void UnloadGeometry2D(BRITE::Geometry2DHandle geometry) {
+        (void)geometry;
+    }
+    // A texture from RGBA8 pixels in memory, `width` x `height` of them, top row first, taken as they are (a caller
+    // that draws premultiplied hands premultiplied texels). Sampled bilinear and clamped at its edges. Unloaded with
+    // UnloadTexture. NullTextureHandle when the size and the pixels disagree, and from this default.
+    virtual BRITE::TextureHandle LoadTextureFromPixels(int width, int height, std::span<const BRITE::Color> pixels) {
+        (void)width;
+        (void)height;
+        (void)pixels;
+        return BRITE::NullTextureHandle;
+    }
+    // A loaded texture's size in texels -- a render texture's too. False, and both zero, when the handle names none,
+    // and from this default.
+    virtual bool TextureSize(BRITE::TextureHandle texture, int& width, int& height) {
+        (void)texture;
+        width = height = 0;
+        return false;
+    }
 
     // How a texture is sampled from now on, by every draw that names it.
     // Returns false when the handle names no texture, or names a render

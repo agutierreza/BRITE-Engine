@@ -1,0 +1,41 @@
+/* Sized in dp: 1dp is a pixel at 720 lines, and scales with the window's height. Restyle freely: nothing in C++
+   depends on a colour, a size or a corner here. */
+body {
+    display: block;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    font-family: "Anonymous Pro";
+    font-weight: bold;
+    font-size: 20dp;
+    line-height: 28dp;
+    color: #e8edf2;
+}
+div { display: block; }
+#panel {
+    width: 520dp;
+    margin: 140dp auto 0 auto;
+    padding: 20dp 24dp;
+    border: 1dp #ffffff40;
+    border-radius: 14dp;
+    background-color: #101820d8;
+}
+#title { font-size: 32dp; line-height: 44dp; margin-bottom: 16dp; }
+#choices { margin-bottom: 16dp; }
+.choice {
+    display: inline-block;
+    width: 140dp;
+    padding: 12dp 0;
+    margin-right: 12dp;
+    text-align: center;
+    border: 1dp #ffffff30;
+    border-radius: 8dp;
+    background-color: #ffffff12;
+    tab-index: auto;
+    focus: auto;
+    nav: auto;
+}
+.choice:hover { background-color: #ffffff22; }
+.choice:focus { border-color: #ffffffd0; background-color: #ffffff30; }
+.choice:active { background-color: #ffffff50; }
+#status { color: #a8b4c0; }

@@ -51,6 +51,13 @@ option(BRITE_BUILD_AUDIO "Build the audio module: SoLoud, and the sounds a scene
 option(BRITE_BUILD_PERSISTENCE "Build the persistence module: PhysicsFS, packed assets and a saved game state" ON)
 option(BRITE_BUILD_CONTENT "Build the content module: shipped files named once, read through one root, and a manifest" ON)
 option(BRITE_BUILD_DEBUG_UI "Fetch rlImGui and put it on the include path (a debug UI's raylib binding; needs raylib)" ON)
+# The UI module: documents and stylesheets (RmlUi's RML and RCSS) laid out with no window and no GPU and drawn through the
+# RenderPass. ON by default wherever the raylib module is (its fonts are rasterised by raylib), and OFF -- not an error --
+# where raylib is off, so a headless build that switches raylib off need not know the module exists.
+include(CMakeDependentOption)
+cmake_dependent_option(BRITE_BUILD_UI
+    "Build the UI module: RmlUi documents and stylesheets, drawn through RenderPass (needs raylib; reads through PhysicsFS)"
+    ON "BRITE_BUILD_RAYLIB" OFF)
 # The Tracy profiler is OFF by default. Tracy LISTENS ON THE NETWORK: a program built with it opens a port, and the first
 # run on Windows asks the person at the keyboard for firewall access. A consumer that wants to profile sets this ON before
 # add_subdirectory(). BRITE's ProfilerLifetimeTests are built only when it is ON, so a build that checks the profiler's
@@ -137,8 +144,8 @@ if(BRITE_BUILD_RAYLIB OR BRITE_BUILD_PERSISTENCE OR BRITE_BUILD_CONTENT)
     FetchContent_MakeAvailable(nlohmann_json)
 endif()
 
-if(BRITE_BUILD_PERSISTENCE)
-    # PhysicsFS, pinned to one commit: a branch's archive is a moving target, and a clean configure would build whatever
+if(BRITE_BUILD_PERSISTENCE OR BRITE_BUILD_UI)
+    # PhysicsFS -- the persistence module's files, and every file the UI module reads -- pinned to one commit: a branch's archive is a moving target, and a clean configure would build whatever
     # upstream held that day. Not to its newest release, release-3.2.0: its cmake_minimum_required(VERSION 3.0) is
     # refused by CMake 4 ("Compatibility with CMake < 3.5 has been removed"). This is main as of 2026-10-26 -- the
     # 3.3.0 line every build until now compiled, since it fetched main -- whose own minimum is 3.5...4.0. The hash makes
@@ -151,6 +158,37 @@ if(BRITE_BUILD_PERSISTENCE)
     set(PHYSFS_BUILD_SHARED OFF CACHE BOOL "" FORCE)
     set(PHYSFS_BUILD_TEST OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(physfs)
+endif()
+
+if(BRITE_BUILD_UI)
+    # RmlUi, the UI module's layout and styling, pinned to its 6.3 release by the archive's hash: a different download
+    # stops the configure rather than building something else. Built static, with NO font engine of its own -- so
+    # FreeType is neither fetched nor linked: the module hands RmlUi one on raylib's rasteriser -- and none of its
+    # samples, bindings or plugins. Its options are its own (RMLUI_*), forced here as the other dependencies' are;
+    # BUILD_SHARED_LIBS, which RmlUi reads and every other project might, is set for RmlUi alone and put back.
+    FetchContent_Declare(
+        rmlui
+        URL https://github.com/mikke89/RmlUi/archive/refs/tags/6.3.tar.gz
+        URL_HASH SHA256=d977298bb6147610e5984d5db85ddf284020d655a8713913f6982074f1dbdede
+    )
+    set(RMLUI_FONT_ENGINE "none" CACHE STRING "" FORCE)
+    set(RMLUI_SAMPLES OFF CACHE BOOL "" FORCE)
+    set(RMLUI_LUA_BINDINGS OFF CACHE BOOL "" FORCE)
+    set(RMLUI_SVG_PLUGIN OFF CACHE BOOL "" FORCE)
+    set(RMLUI_LOTTIE_PLUGIN OFF CACHE BOOL "" FORCE)
+    set(RMLUI_HARFBUZZ_SAMPLE OFF CACHE BOOL "" FORCE)
+    set(RMLUI_TRACY_PROFILING OFF CACHE BOOL "" FORCE)
+    if(DEFINED BUILD_SHARED_LIBS)
+        set(BRITE_SAVED_BUILD_SHARED_LIBS "${BUILD_SHARED_LIBS}")
+    endif()
+    set(BUILD_SHARED_LIBS OFF)
+    FetchContent_MakeAvailable(rmlui)
+    if(DEFINED BRITE_SAVED_BUILD_SHARED_LIBS)
+        set(BUILD_SHARED_LIBS "${BRITE_SAVED_BUILD_SHARED_LIBS}")
+        unset(BRITE_SAVED_BUILD_SHARED_LIBS)
+    else()
+        unset(BUILD_SHARED_LIBS)
+    endif()
 endif()
 
 if(BRITE_BUILD_DEBUG_UI)
@@ -496,6 +534,22 @@ if(BRITE_BUILD_PERSISTENCE)
     list(APPEND BRITE_MODULES BRITEPersistence)
 endif()
 
+if(BRITE_BUILD_UI)
+    # The UI module (modules/ui/include/UI/UiContext.hpp says what it does and leaves out). RmlUi, raylib and PhysicsFS
+    # are its PRIVATE dependencies: no RmlUi type crosses its headers, so a consumer reaches the module's API and
+    # nothing of RmlUi's.
+    add_library(BRITEUi STATIC
+        modules/ui/src/UI/UiContext.cpp
+        modules/ui/src/UI/RenderInterface.cpp
+        modules/ui/src/UI/FontEngine.cpp
+        modules/ui/src/UI/Interfaces.cpp
+    )
+    add_library(BRITE::UI ALIAS BRITEUi)
+    target_include_directories(BRITEUi PUBLIC modules/ui/include PRIVATE ${physfs_SOURCE_DIR}/src)
+    target_link_libraries(BRITEUi PUBLIC BRITECore PRIVATE RmlUi::Core raylib physfs-static)
+    list(APPEND BRITE_MODULES BRITEUi)
+endif()
+
 if(BRITE_BUILD_DEBUG_UI)
     # Today the module is rlImGui's sources on the include path and nothing more: ImGui itself is not fetched and
     # nothing is compiled, so a consumer cannot call it yet. It is kept so that a debug UI can be built on it.
@@ -540,6 +594,12 @@ if(BRITE_ENABLE_SANITIZERS)
         target_link_options(BRITECore PUBLIC
             -fsanitize=address -fsanitize=undefined)
         message(STATUS "BRITE: ASan + UBSan enabled (engine, tests, and clients)")
+        # RmlUi does not link the core, so it would be the one uninstrumented library that hands the module standard
+        # containers it grows itself -- where AddressSanitizer's container checks see half the story. It is built
+        # under AddressSanitizer as the module is.
+        if(TARGET rmlui_core)
+            target_compile_options(rmlui_core PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+        endif()
         # Tracy's crash handler goes first in the vectored exception chain and, while a profiler
         # is connected, takes any access violation for a crash -- including the first-chance faults
         # AddressSanitizer raises on purpose to commit its shadow memory -- and ends the process.
@@ -652,17 +712,40 @@ if(BRITE_BUILD_TESTS)
     if(BRITE_BUILD_AUDIO)
         list(APPEND BRITE_TEST_SOURCES tests/SceneSoundsTests.cpp)
     endif()
+    if(BRITE_BUILD_RAYLIB)
+        # The raylib backend drawing RenderPass's 2D geometry, under a hidden window.
+        list(APPEND BRITE_TEST_SOURCES tests/Geometry2DTests.cpp)
+    endif()
+    if(BRITE_BUILD_UI)
+        # The UI module, headless: no window and no GPU, its drawing recorded by a backend that keeps what it is given.
+        list(APPEND BRITE_TEST_SOURCES tests/UiDocumentTests.cpp)
+    endif()
     add_executable(BRITETests ${BRITE_TEST_SOURCES})
     target_link_libraries(BRITETests PRIVATE BRITEEngine gtest_main)
     # Which modules this configure builds, for ModuleBoundaryTests: each one's headers must be reachable exactly then.
     set_source_files_properties(tests/ModuleBoundaryTests.cpp PROPERTIES COMPILE_DEFINITIONS
-        "BRITE_TEST_MODULE_RAYLIB=$<BOOL:${BRITE_BUILD_RAYLIB}>;BRITE_TEST_MODULE_BOX2D=$<BOOL:${BRITE_BUILD_BOX2D}>;BRITE_TEST_MODULE_BOX3D=$<BOOL:${BRITE_BUILD_BOX3D}>;BRITE_TEST_MODULE_AUDIO=$<BOOL:${BRITE_BUILD_AUDIO}>;BRITE_TEST_MODULE_PERSISTENCE=$<BOOL:${BRITE_BUILD_PERSISTENCE}>;BRITE_TEST_MODULE_DEBUG_UI=$<BOOL:${BRITE_BUILD_DEBUG_UI}>;BRITE_TEST_MODULE_CONTENT=$<BOOL:${BRITE_BUILD_CONTENT}>")
+        "BRITE_TEST_MODULE_UI=$<BOOL:${BRITE_BUILD_UI}>;BRITE_TEST_MODULE_RAYLIB=$<BOOL:${BRITE_BUILD_RAYLIB}>;BRITE_TEST_MODULE_BOX2D=$<BOOL:${BRITE_BUILD_BOX2D}>;BRITE_TEST_MODULE_BOX3D=$<BOOL:${BRITE_BUILD_BOX3D}>;BRITE_TEST_MODULE_AUDIO=$<BOOL:${BRITE_BUILD_AUDIO}>;BRITE_TEST_MODULE_PERSISTENCE=$<BOOL:${BRITE_BUILD_PERSISTENCE}>;BRITE_TEST_MODULE_DEBUG_UI=$<BOOL:${BRITE_BUILD_DEBUG_UI}>;BRITE_TEST_MODULE_CONTENT=$<BOOL:${BRITE_BUILD_CONTENT}>")
     # Whether the content module is built, for ModelReadbackTests: its case of a model loaded through a routing.
     set_source_files_properties(tests/ModelReadbackTests.cpp PROPERTIES COMPILE_DEFINITIONS
         "BRITE_TEST_MODULE_CONTENT=$<BOOL:${BRITE_BUILD_CONTENT}>")
     # ContentManifestScriptTests runs the manifest script as a build would.
     set_source_files_properties(tests/ContentManifestScriptTests.cpp PROPERTIES COMPILE_DEFINITIONS
         "BRITE_TEST_CMAKE_COMMAND=\"${CMAKE_COMMAND}\";BRITE_TEST_MANIFEST_SCRIPT=\"${BRITE_CONTENT_MANIFEST_SCRIPT}\"")
+    if(BRITE_BUILD_UI)
+        # UiDocumentTests mounts its documents' folder, and the folder of raylib's own example font (Anonymous Pro, under
+        # the SIL Open Font License, which the file carries in its name table) -- read where they are, never copied.
+        # And one document packed as an application packs assets.pak -- a zip -- at build time, beside BRITETests.
+        set(BRITE_TEST_UI_PAK "${CMAKE_CURRENT_BINARY_DIR}/ui_fixture.pak")
+        add_custom_command(OUTPUT "${BRITE_TEST_UI_PAK}"
+            COMMAND ${CMAKE_COMMAND} -E tar cf "${BRITE_TEST_UI_PAK}" --format=zip swatch.rml swatch.rcss
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests/ui"
+            DEPENDS tests/ui/swatch.rml tests/ui/swatch.rcss
+            COMMENT "Packing the UI test fixture into ui_fixture.pak")
+        add_custom_target(BRITETestUiPak DEPENDS "${BRITE_TEST_UI_PAK}")
+        add_dependencies(BRITETests BRITETestUiPak)
+        set_source_files_properties(tests/UiDocumentTests.cpp PROPERTIES COMPILE_DEFINITIONS
+            "BRITE_TEST_UI_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/ui\";BRITE_TEST_FONT_DIR=\"${raylib_SOURCE_DIR}/examples/text/resources\";BRITE_TEST_UI_PAK=\"${BRITE_TEST_UI_PAK}\"")
+    endif()
     if(WIN32)
         # ProfilerLifetimeTests finds its own profiler's port in the table of listening sockets.
         target_link_libraries(BRITETests PRIVATE iphlpapi)
@@ -692,6 +775,9 @@ endif()
 #
 # examples/lit_cube draws a cube through the lit (PBR) path, and builds for the web platform as a page: the smallest
 # proof that the engine draws, lit, in a browser.
+#
+# examples/ui_menu is a menu written as a document and a stylesheet, drawn by the UI module (when it is built), also
+# for the web platform as a page.
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(BRITE_BUILD_EXAMPLES_DEFAULT ON)
 else()
@@ -703,4 +789,8 @@ option(BRITE_BUILD_EXAMPLES
 if(BRITE_BUILD_EXAMPLES AND BRITE_BUILD_RAYLIB)
     add_subdirectory(examples/hello)
     add_subdirectory(examples/lit_cube)
+    if(BRITE_BUILD_UI)
+        # examples/ui_menu: a document and a stylesheet drawn by the UI module, on the desktop and as a page.
+        add_subdirectory(examples/ui_menu)
+    endif()
 endif()

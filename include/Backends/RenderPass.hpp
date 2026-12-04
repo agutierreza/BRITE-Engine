@@ -108,6 +108,32 @@ struct Line3DDrawCommand {
     Color Tint;
 };
 
+// 2D GEOMETRY -- indexed triangles in screen space, for a UI that hands over meshes of its own (filled and rounded
+// boxes, borders, glyph quads). A vertex: where it is in the target's pixels (top-left origin, y down), its colour
+// PREMULTIPLIED by its alpha ({r*a, g*a, b*a, a} in 0..255), and where it reads its draw's texture (0..1, top row at
+// v = 0; ignored by an untextured draw).
+struct Vertex2D {
+    Vector2 Position;
+    Color Colour;
+    Vector2 TexCoord;
+};
+
+// A 2D geometry the backend keeps (IRenderBackend::LoadGeometry2D) until it is unloaded: made once, drawn by as many
+// commands as name it.
+using Geometry2DHandle = uint64_t;
+constexpr Geometry2DHandle NullGeometry2DHandle = 0;
+
+// One draw of a kept 2D geometry: moved by Translation (pixels), textured by Texture -- whose texels are read as
+// premultiplied too -- or plain white with none, and clipped to Scissor when it has one (a rectangle in the target's
+// pixels, top-left origin). Blended premultiplied: the source added, the target kept times one minus the source's
+// alpha. Triangles are drawn whichever way they wind.
+struct Geometry2DDrawCommand {
+    Geometry2DHandle Geometry = NullGeometry2DHandle;
+    TextureHandle Texture = NullTextureHandle;
+    Vector2 Translation = {0.0f, 0.0f};
+    std::optional<Rectangle> Scissor;
+};
+
 struct RectDrawCommand {
     Rectangle DestRect;
     Vector2 Origin;
@@ -492,6 +518,9 @@ struct RenderPass {
     std::vector<RectDrawCommand> RectCommands;
     std::vector<Primitive3DDrawCommand> Primitive3DCommands;
     std::vector<Line3DDrawCommand> Line3DCommands;
+    // 2D geometry (Geometry2DDrawCommand), drawn IN THE ORDER GIVEN -- one list, so fills, text and images interleave
+    // as a UI paints them -- after the rects, outside any Camera2D, and before UIDrawCallbacks.
+    std::vector<Geometry2DDrawCommand> Geometry2DCommands;
 
     // Optional callbacks executed immediately after ClearBackground, before anything else.
     // Useful for full-screen shaders like TorusStarsRenderSystem.

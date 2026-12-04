@@ -1,0 +1,44 @@
+/* UiDocumentTests' layout: every size in dp, so each box scales with the dp ratio. RmlUi has no user-agent stylesheet:
+   every element is inline until a stylesheet says otherwise. */
+body {
+    display: block;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: "Anonymous Pro";
+    font-weight: bold;
+    font-size: 16dp;
+    line-height: 20dp;
+    color: #ffffff;
+}
+div { display: block; }
+
+/* 400 x 200 of content inside 10 of padding and a 2 wide border, its border box at (100, 60). */
+#panel {
+    position: absolute;
+    left: 100dp;
+    top: 60dp;
+    width: 400dp;
+    height: 200dp;
+    padding: 10dp;
+    border: 2dp #ffffff;
+    background-color: #20304080;
+}
+/* As wide as its text: the font's advances, nothing else. */
+#word { display: inline-block; }
+
+/* A 50 x 30 window onto a 200 x 100 red box: everything inside is clipped to the window. */
+#clip {
+    position: absolute;
+    left: 20dp;
+    top: 300dp;
+    width: 50dp;
+    height: 30dp;
+    overflow: hidden;
+}
+#inner {
+    width: 200dp;
+    height: 100dp;
+    background-color: #ff0000;
+}

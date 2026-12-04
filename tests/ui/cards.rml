@@ -1,0 +1,18 @@
+<rml>
+<head>
+    <title>cards</title>
+    <!-- UiDocumentTests: two cards side by side, moved between and pressed by navigation alone; a label and a flag
+         from the data model "cards". -->
+    <link type="text/rcss" href="cards.rcss"/>
+</head>
+<body data-model="cards">
+    <div id="row" data-event-back="went_back()">
+        <div id="left" class="card" autofocus="" data-event-click="choose('left')">Left</div>
+        <div id="right" class="card" data-event-click="choose('right')">Right</div>
+    </div>
+    <div id="status">
+        <span id="label">{{label}}</span>
+        <span id="flag" data-if="flag">!</span>
+    </div>
+</body>
+</rml>

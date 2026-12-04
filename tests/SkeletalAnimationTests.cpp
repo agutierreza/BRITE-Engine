@@ -47,6 +47,7 @@
 #include <Backends/RenderPass.hpp>
 #include <gtest/gtest.h>
 
+#include "LogCapture.hpp"
 #include "ScratchFolder.hpp"
 
 #include <raylib.h>
@@ -1267,33 +1268,8 @@ int RedAt(const std::vector<BRITE::Color>& pixels, float x, float y) {
     return static_cast<int>(pixels.at(static_cast<std::size_t>(row * SIZE + column)).r);
 }
 
-// Every line logged through the default logger while it lives, counted by what it says (as in
-// ReflectionMultisampleTests).
-class LogCapture {
-  public:
-    LogCapture() : m_sink(std::make_shared<spdlog::sinks::ostream_sink_mt>(m_lines)) {
-        spdlog::default_logger()->sinks().push_back(m_sink);
-    }
-    ~LogCapture() {
-        auto& sinks = spdlog::default_logger()->sinks();
-        sinks.erase(std::remove(sinks.begin(), sinks.end(), m_sink), sinks.end());
-    }
-    LogCapture(const LogCapture&) = delete;
-    LogCapture& operator=(const LogCapture&) = delete;
-    int Count(const std::string& text) {
-        m_sink->flush();
-        std::istringstream lines(m_lines.str());
-        int count = 0;
-        for (std::string line; std::getline(lines, line);)
-            if (line.find(text) != std::string::npos)
-                ++count;
-        return count;
-    }
-
-  private:
-    std::ostringstream m_lines; // before the sink, which writes into it
-    std::shared_ptr<spdlog::sinks::ostream_sink_mt> m_sink;
-};
+// Every line logged through the default logger while it lives, counted by what it says (LogCapture.hpp).
+using BRITE::Test::LogCapture;
 
 // How many pixels differ by more than `levels` in any channel.
 int Differing(const std::vector<BRITE::Color>& a, const std::vector<BRITE::Color>& b, int levels) {

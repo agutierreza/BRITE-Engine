@@ -1,0 +1,10 @@
+<rml>
+<head>
+    <title>swatch</title>
+    <!-- UiDocumentTests: one translucent box and nothing else, so the pass holds exactly its one draw. -->
+    <link type="text/rcss" href="swatch.rcss"/>
+</head>
+<body>
+    <div id="swatch"></div>
+</body>
+</rml>

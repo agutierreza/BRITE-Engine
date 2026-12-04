@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -155,6 +156,17 @@ class RaylibRenderBackend : public IRenderBackend {
     BRITE::TextureHandle LoadTexture(const char* fileName) override;
     void UnloadTexture(BRITE::TextureHandle texture) override;
     bool SetTextureSampling(BRITE::TextureHandle texture, const TextureSampling& sampling) override;
+    // 2D geometry (IRenderBackend): kept on the CPU and streamed through rlgl's batch when a pass's
+    // Geometry2DCommands are drawn.
+    BRITE::Geometry2DHandle LoadGeometry2D(std::span<const BRITE::Vertex2D> vertices,
+                                           std::span<const std::uint32_t> indices) override;
+    void UnloadGeometry2D(BRITE::Geometry2DHandle geometry) override;
+    BRITE::TextureHandle LoadTextureFromPixels(int width, int height, std::span<const BRITE::Color> pixels) override;
+    bool TextureSize(BRITE::TextureHandle texture, int& width, int& height) override;
+    // How many 2D geometries are kept: for tests.
+    std::size_t Geometries2DHeld() const {
+        return m_geometries2D.size();
+    }
     bool SetModelTextureSampling(BRITE::ModelHandle model, const TextureSampling& sampling) override;
 
     // The OpenGL name behind a texture handle, or 0 when it names no plain
@@ -498,6 +510,14 @@ class RaylibRenderBackend : public IRenderBackend {
         void* ptr; // Points to either a Texture2D or a RenderTexture2D
     };
     std::unordered_map<BRITE::TextureHandle, TextureData> m_textures;
+
+    // The kept 2D geometries, by handle (handles from m_nextId, as textures' are), and the draw of a pass's list.
+    struct Geometry2D {
+        std::vector<BRITE::Vertex2D> vertices;
+        std::vector<std::uint32_t> indices;
+    };
+    std::unordered_map<BRITE::Geometry2DHandle, Geometry2D> m_geometries2D;
+    void DrawGeometry2DCommands(const BRITE::RenderPass& pass);
 
     // A multisampled render texture's drawing surface. The handle's own entry
     // in m_textures is an ordinary render texture, the one a pass is resolved

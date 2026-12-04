@@ -10,6 +10,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <raylib.h>
 #include <raymath.h>
 #include <rlgl.h>
@@ -1003,6 +1004,9 @@ void RaylibRenderBackend::SubmitRenderPass(const BRITE::RenderPass& pass) {
         ::EndMode2D();
     }
 
+    // 2D geometry: in the order given, premultiplied, outside any Camera2D.
+    DrawGeometry2DCommands(pass);
+
     for (auto& cb : pass.UIDrawCallbacks) {
         if (cb)
             cb();
@@ -1830,8 +1834,8 @@ void RaylibRenderBackend::RenderMotionBlur(const BRITE::RenderPass& pass, int ta
     // A model draw's pose, for its velocity, as its lit draw took it (GPU SKINNING, RaylibRenderBackend.hpp): on the
     // GPU, its bones (returned, for the skinned velocity program), worked out already for its lit draw unless another
     // draw of the model asked since; on the CPU -- over the bone cap, or on a device that refuses the skinned velocity
-    // program, which costs this pass alone -- its vertices, into the model's buffers. The one pose skins both ends of
-    // the motion: a skinned draw is blurred by its placement only (ModelDrawCommand::Previous).
+    // program, which costs the velocity draw alone, from then on -- its vertices, into the model's buffers. The one
+    // pose skins both ends of the motion: a skinned draw is blurred by its placement only (ModelDrawCommand::Previous).
     auto poseForVelocity = [&](const BRITE::ModelDrawCommand& cmd, std::size_t command) -> const Skin* {
         if (ModelSkinsOnGpu(cmd.Model) && m_post->SkinnedVelocityReady() &&
             PoseBonesForDraw(cmd.Model, cmd.Pose, command))
@@ -3292,6 +3296,132 @@ bool RaylibRenderBackend::ReadRenderTexture(BRITE::TextureHandle target, int& wi
 
     ::UnloadImage(image);
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// 2D geometry and textures from memory
+// ---------------------------------------------------------------------------------------------------------------------
+
+BRITE::Geometry2DHandle RaylibRenderBackend::LoadGeometry2D(std::span<const BRITE::Vertex2D> vertices,
+                                                            std::span<const std::uint32_t> indices) {
+    if (vertices.empty() || indices.empty() || indices.size() % 3 != 0) {
+        spdlog::warn("LoadGeometry2D: {} vertices and {} indices are not triangles", vertices.size(), indices.size());
+        return BRITE::NullGeometry2DHandle;
+    }
+    for (const std::uint32_t index : indices) {
+        if (index >= vertices.size()) {
+            spdlog::warn("LoadGeometry2D: index {} is past the {} vertices", index, vertices.size());
+            return BRITE::NullGeometry2DHandle;
+        }
+    }
+    const BRITE::Geometry2DHandle handle = m_nextId++;
+    m_geometries2D[handle] = {std::vector<BRITE::Vertex2D>(vertices.begin(), vertices.end()),
+                              std::vector<std::uint32_t>(indices.begin(), indices.end())};
+    return handle;
+}
+
+void RaylibRenderBackend::UnloadGeometry2D(BRITE::Geometry2DHandle geometry) {
+    m_geometries2D.erase(geometry);
+}
+
+BRITE::TextureHandle RaylibRenderBackend::LoadTextureFromPixels(int width, int height,
+                                                                std::span<const BRITE::Color> pixels) {
+    if (width <= 0 || height <= 0 ||
+        pixels.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height)) {
+        spdlog::warn("LoadTextureFromPixels: {} pixels are not {} x {}", pixels.size(), width, height);
+        return BRITE::NullTextureHandle;
+    }
+    static_assert(sizeof(BRITE::Color) == 4, "BRITE::Color is four bytes, so the pixels are an RGBA8 image");
+    ::Image image{};
+    image.data = const_cast<BRITE::Color*>(pixels.data()); // only read: LoadTextureFromImage copies it to the GPU
+    image.width = width;
+    image.height = height;
+    image.mipmaps = 1;
+    image.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+    auto* tex = new ::Texture2D(::LoadTextureFromImage(image));
+    if (tex->id == 0) {
+        delete tex;
+        return BRITE::NullTextureHandle;
+    }
+    ::SetTextureFilter(*tex, TEXTURE_FILTER_BILINEAR);
+    ::SetTextureWrap(*tex, TEXTURE_WRAP_CLAMP);
+    const BRITE::TextureHandle handle = m_nextId++;
+    m_textures[handle] = {false, tex};
+    return handle;
+}
+
+bool RaylibRenderBackend::TextureSize(BRITE::TextureHandle texture, int& width, int& height) {
+    width = height = 0;
+    auto it = m_textures.find(texture);
+    if (it == m_textures.end())
+        return false;
+    const ::Texture2D& tex = it->second.isRenderTexture ? static_cast<RenderTexture2D*>(it->second.ptr)->texture
+                                                        : *static_cast<::Texture2D*>(it->second.ptr);
+    width = tex.width;
+    height = tex.height;
+    return true;
+}
+
+// Each command's triangles through rlgl's batch, one vertex per index (the batch draws arrays), under premultiplied
+// blending and with no face culled: a UI's triangles come wound either way, and rlgl culls those clockwise on screen.
+// A change of scissor flushes the batch (BeginScissorMode and EndScissorMode do), as a change of texture does.
+// BeginScissorMode measures from the top of whatever is bound -- the window, or the render texture a pass draws into.
+void RaylibRenderBackend::DrawGeometry2DCommands(const BRITE::RenderPass& pass) {
+    if (pass.Geometry2DCommands.empty())
+        return;
+    ::rlDrawRenderBatchActive();
+    ::rlDisableBackfaceCulling();
+    ::BeginBlendMode(BLEND_ALPHA_PREMULTIPLY);
+    std::optional<BRITE::Rectangle> scissor;
+    // Triangles sent to the batch at a time, well inside its room; a longer geometry is sent in parts.
+    constexpr std::size_t TRIANGLES_PER_RUN = 2048;
+    for (const BRITE::Geometry2DDrawCommand& cmd : pass.Geometry2DCommands) {
+        auto geometry = m_geometries2D.find(cmd.Geometry);
+        if (geometry == m_geometries2D.end())
+            continue;
+        unsigned int textureId = ::rlGetTextureIdDefault();
+        if (cmd.Texture != BRITE::NullTextureHandle) {
+            auto it = m_textures.find(cmd.Texture);
+            if (it == m_textures.end())
+                continue;
+            textureId = it->second.isRenderTexture ? static_cast<RenderTexture2D*>(it->second.ptr)->texture.id
+                                                   : static_cast<::Texture2D*>(it->second.ptr)->id;
+        }
+        const bool sameScissor =
+            scissor.has_value() == cmd.Scissor.has_value() &&
+            (!scissor || (scissor->x == cmd.Scissor->x && scissor->y == cmd.Scissor->y &&
+                          scissor->width == cmd.Scissor->width && scissor->height == cmd.Scissor->height));
+        if (!sameScissor) {
+            if (cmd.Scissor) {
+                ::BeginScissorMode(static_cast<int>(cmd.Scissor->x), static_cast<int>(cmd.Scissor->y),
+                                   static_cast<int>(cmd.Scissor->width), static_cast<int>(cmd.Scissor->height));
+            } else {
+                ::EndScissorMode();
+            }
+            scissor = cmd.Scissor;
+        }
+        const std::vector<BRITE::Vertex2D>& vertices = geometry->second.vertices;
+        const std::vector<std::uint32_t>& indices = geometry->second.indices;
+        const float dx = cmd.Translation.x, dy = cmd.Translation.y;
+        for (std::size_t first = 0; first < indices.size(); first += 3 * TRIANGLES_PER_RUN) {
+            const std::size_t last = std::min(indices.size(), first + 3 * TRIANGLES_PER_RUN);
+            ::rlCheckRenderBatchLimit(static_cast<int>(last - first));
+            ::rlSetTexture(textureId);
+            ::rlBegin(RL_TRIANGLES);
+            for (std::size_t i = first; i < last; ++i) {
+                const BRITE::Vertex2D& v = vertices[indices[i]];
+                ::rlColor4ub(v.Colour.r, v.Colour.g, v.Colour.b, v.Colour.a);
+                ::rlTexCoord2f(v.TexCoord.x, v.TexCoord.y);
+                ::rlVertex2f(v.Position.x + dx, v.Position.y + dy);
+            }
+            ::rlEnd();
+            ::rlSetTexture(0);
+        }
+    }
+    if (scissor)
+        ::EndScissorMode();
+    ::EndBlendMode(); // draws what the batch holds
+    ::rlEnableBackfaceCulling();
 }
 
 BRITE::TextureHandle RaylibRenderBackend::LoadTexture(const char* fileName) {
