@@ -325,4 +325,5 @@ the profiler's lifetime configures with `-DBRITE_ENABLE_PROFILER=ON`.
 
 ## Licence
 
-BRITE Engine is released under the MIT License. (A `LICENSE` file is not in the repository yet.)
+BRITE Engine is released under the MIT License; see [`LICENSE`](LICENSE). The libraries it fetches or vendors
+(`external/tweeny` among them) keep their own licences.
