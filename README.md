@@ -28,8 +28,8 @@ cold clone, with nothing else installed (no vcpkg, no Visual Studio, no Python).
 pacman -S mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja
 ```
 
-3. **Network access to github.com at configure time.** CMake downloads the dependencies as archives from GitHub (10 of
-   them for BRITE's own default build, GoogleTest included; 11 with the profiler on; fewer with modules off -- see
+3. **Network access to github.com at configure time.** CMake downloads the dependencies as archives from GitHub (11 of
+   them for BRITE's own default build, GoogleTest included; 12 with the profiler on; fewer with modules off -- see
    below). `git` is not needed to build, only to clone.
 4. **A graphics driver with OpenGL 3.3** to open a window. Some of BRITE's tests open one too.
 
@@ -89,6 +89,7 @@ if(NOT TARGET BRITE::Raylib)
     set(BRITE_BUILD_PERSISTENCE OFF)
     set(BRITE_BUILD_CONTENT OFF)
     set(BRITE_BUILD_DEBUG_UI OFF)
+    set(BRITE_BUILD_UI OFF)
 
     add_subdirectory("${BRITE_DIR}" brite)
 endif()
@@ -236,40 +237,20 @@ All are ON by default. A module's dependencies are fetched only when it is on.
 | `BRITE_BUILD_AUDIO` | `BRITE::Audio` | the sounds a scene keeps | SoLoud RELEASE_20200207 |
 | `BRITE_BUILD_PERSISTENCE` | `BRITE::Persistence` | packed assets and a saved game state | PhysicsFS (one pinned commit), nlohmann_json |
 | `BRITE_BUILD_CONTENT` | `BRITE::Content` | shipped files read through one root, and a manifest | nlohmann_json |
+| `BRITE_BUILD_UI` | `BRITE::UI` | RmlUi documents and stylesheets, drawn through the render pass; default ON only when raylib is on | RmlUi 6.3 (pinned by hash), PhysicsFS |
 | `BRITE_BUILD_DEBUG_UI` | `BRITE::DebugUI` | rlImGui on the include path (nothing calls it yet; needs raylib) | rlImGui (the `main` archive) |
 | `BRITE_ENABLE_PROFILER` | *(in the core)* | the Tracy profiler (below); **OFF by default** | Tracy v0.10, when on |
 | `BRITE_ENABLE_SANITIZERS` | | ASan and UBSan; default ON for Debug builds only | |
-| `BRITE_BUILD_TESTS` | `BRITETests` | BRITE's own suite; default ON only at the top level | GoogleTest v1.14.0 |
-| `BRITE_BUILD_EXAMPLES` | `hello`, `lit_cube` | `examples/hello` and `examples/lit_cube`; default ON only at the top level; needs raylib | |
+| `BRITE_BUILD_TESTS` | `BRITETests` | BRITE's own suite; default ON only at the top level, and not on the web | GoogleTest v1.14.0 |
+| `BRITE_BUILD_EXAMPLES` | `hello`, `lit_cube`, `ui_menu` | `examples/hello` and `examples/lit_cube`, and `examples/ui_menu` when the UI module is built; default ON only at the top level; needs raylib | |
 
 Box3D and rlImGui are fetched from a moving branch, and not pinned: a clean configure next month can build different
 code than a build today. raylib is pinned to one commit of its `master` branch, and moves only when that pin is changed.
 
 ## The frame
 
-`Application::Run` runs a fixed-timestep loop, 60 ticks a second by default (`SetFixedTimeStep`), with rendering
-decoupled from it (target 144 frames a second; `SetTargetFPS`). Time carried over from one frame to the next accumulates
-(a frame longer than 0.25 s counts as 0.25 s); each whole tick runs the scenes, and a frame that finishes no tick draws
-the last state again.
-
-Each tick walks the scene stack top down until a scene whose `BlocksUpdate()` is true, and runs these on each. This is the
-real order, from `Application.cpp`:
-
-1. `Scene::OnInstantiation()` -- spawn and destroy entities;
-2. `PhysicsSystem::PreStep` -- bodies, shapes and joints are created from the components (a scene has no physics until it
-   is given a backend with `GetPhysicsSystem().Init(registry, backend)`);
-3. `Scene::OnLogicStep(dt)` -- gameplay and input;
-4. `PhysicsSystem::Step` -- the solver steps, and the result is copied back into `TransformComponent`;
-5. `Scene::OnRenderPrepStep(dt)` -- camera work, interpolation.
-
-Before the five, once per tick, `Application::OnFixedTick(dt)` runs, after that tick's input is flushed and before any
-scene reads it. Rendering follows, once per frame, bottom up through the scenes that are visible (from the top of the
-stack down to the first whose `BlocksRender()` is true): each scene's `OnRender(BRITE::RenderPass&)`, all into one pass.
-Changing the scene stack (`PushScene`, `PopScene`, `ChangeScene`) is deferred to the start of the next frame, so a scene
-may call them from its own hooks. A pushed scene's `OnStart` runs then, and a removed one's `OnShutdown`; `ChangeScene`
-replaces the whole stack, not only the top scene.
-
-The hooks of `Scene`, from `include/Framework/Scene.hpp`:
+**What a scene implements.** `Scene` (`include/Framework/Scene.hpp`) declares six hooks, each empty by default, and two
+switches that are true by default:
 
 ```cpp
 virtual void OnStart() {}
@@ -278,7 +259,80 @@ virtual void OnLogicStep(double dt) {}
 virtual void OnRenderPrepStep(double dt) {}
 virtual void OnRender(BRITE::RenderPass& pass) {}
 virtual void OnShutdown() {}
+
+virtual bool BlocksUpdate() const { return true; } // true: no scene under this one ticks
+virtual bool BlocksRender() const { return true; } // true: no scene under this one is drawn
 ```
+
+The hooks are what a scene overrides; the frame below says when they run. A fixed tick has five phases, and only three
+of them are hooks: the other two are calls the `Application` makes on the scene's `PhysicsSystem`, which a scene does
+not override.
+
+**The clock.** The fixed step is 1/60 s -- 60 ticks a second -- until `SetFixedTimeStep` changes it, and every tick hook
+is passed that step as `dt`. Rendering is not tied to it: the constructor asks the application backend, when there is
+one, for a target of 144 frames a second (`SetTargetFPS` changes it; the raylib backend ignores it on the web, where the
+browser paces the frames). Each frame measures its own length on the backend's clock (`IApplicationBackend::GetTime`),
+counts at most 0.25 s of it, multiplies it by the time scale (`SetTimeScale`, 1 by default) and adds it to an
+accumulator; each whole step in the accumulator is one tick. So a frame runs no tick, one, or several. With no
+application backend the clock reads 0 and no tick runs.
+
+**Starting and stopping.** `Run`, or the first `RunFrame`, calls `Application::OnStart` once, before the first frame:
+that is where an application queues its first scene. Before every frame, the first included, the loop stops if `Quit`
+has been called or the window asks to close; a frame that has begun runs to its end. Stopping shuts no scene down. The
+`Application`'s destructor does: it calls `OnShutdown` on every scene on the stack, top first, and drops any scene
+change still queued.
+
+**One frame, in the order `Application::Frame` runs it:**
+
+1. The window changes asked for (`SetWindowMode`, `SetWindowSize`) are applied, then the window and draw sizes are read.
+2. The queued scene changes are applied, in the order they were asked for (below). A pushed scene's `OnStart` runs
+   here, and so does a removed scene's `OnShutdown`.
+3. When the stack is not empty, `InputManager::PollVariable` queues this frame's input events on the top scene's
+   `entt::dispatcher` (kept in its registry's context, and made there if it is missing). Then the input backend polls
+   its events.
+4. The fixed ticks the clock owes. Each tick:
+   * when the stack is not empty, `InputManager::FlushFixed` clears the last tick's presses, releases and claims, then
+     applies the input events queued on the top scene's dispatcher since the last tick;
+   * `Application::OnFixedTick(dt)` runs, once, before any scene, whether the stack is empty or not;
+   * the stack is walked from the top down, and each scene runs all five phases before the scene under it starts:
+     1. `OnInstantiation()` -- spawn and destroy entities;
+     2. `GetPhysicsSystem().PreStep(registry)` -- the physics backend (Box2D's or Box3D's) makes bodies, shapes and
+        joints for the components that have none yet (a scene has no physics, and both physics phases do nothing,
+        until it is given a backend with `GetPhysicsSystem().Init(registry, backend)`);
+     3. `OnLogicStep(dt)` -- gameplay and input;
+     4. `GetPhysicsSystem().Step(registry, dt)` -- the solver steps, and the backend copies the result back into the
+        `TransformComponent` of each body that is not static;
+     5. `OnRenderPrepStep(dt)` -- camera work, interpolation.
+
+     The walk stops after the first scene whose `BlocksUpdate()` is true. By default that is the top scene, so only it
+     ticks.
+5. `TickFraction()` is set from the time left in the accumulator (below).
+6. The scenes to draw are found from the top of the stack down, to and including the first whose `BlocksRender()` is
+   true (by default only the top scene). Their `OnRender(pass)` is called from the bottom up, all into one `RenderPass`
+   cleared to black.
+
+**Where `OnRender` draws.** With no internal resolution, the pass's target is the window (`TargetFramebuffer` is
+`NullTextureHandle`) and the pass is submitted as it is. After `SetInternalResolution(width, height)` the pass's target
+is a framebuffer of that size, with `ApplicationOptions::MultisampleCount` samples. Each shader added with
+`AddPostProcessShader` then runs over the picture in turn, alternating between that framebuffer and a second one, and
+the result is drawn into the window scaled by one factor on both axes and centred (letterboxed). Post-process shaders
+run only on this path. With no render backend -- or, with no internal resolution, no application backend -- no
+`OnRender` is called.
+
+**Scene changes are deferred to the next frame.** `PushScene`, `PopScene` and `ChangeScene` only queue a `SceneAction`.
+The queue is applied at step 2 of the next frame (for changes asked for in `Application::OnStart`, the first frame), so
+the stack never changes under a tick or a render, and a scene may ask for a change from `OnInstantiation`,
+`OnLogicStep`, `OnRenderPrepStep` or `OnRender`, as the application may from `OnFixedTick`:
+
+* `PushScene` puts the new scene on top of the stack and calls its `OnStart`. A null scene is not pushed.
+* `PopScene` calls the top scene's `OnShutdown` and removes it. On an empty stack it does nothing.
+* `ChangeScene` replaces the whole stack, not only the top: it calls `OnShutdown` on every scene, top first, clears the
+  stack, then pushes the new scene and calls its `OnStart`. With a null scene the stack is left empty.
+
+A `PopScene` and a `PushScene` queued in one frame are applied together, so they replace only the top scene, and no tick
+sees the stack without it. The queue is a `std::vector` that step 2 walks as it applies it, so a scene must not ask for
+a change from the `OnStart` or `OnShutdown` that step 2 calls: adding to the vector while it is walked is undefined
+behaviour.
 
 **What gets drawn.** `OnRender` fills a `RenderPass` (`include/Backends/RenderPass.hpp`), and the render backend draws
 that and nothing else. `RenderSystem::Update(registry, pass, camera2d, camera3d)` fills it from the registry: an entity
