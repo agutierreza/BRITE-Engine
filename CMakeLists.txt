@@ -330,6 +330,8 @@ if(BRITE_BUILD_RAYLIB)
     add_library(BRITERaylib STATIC
         modules/raylib/src/Backends/GltfMaterials.cpp
         modules/raylib/src/Backends/Raylib/RaylibApplicationBackend.cpp
+        modules/raylib/src/Backends/Raylib/GamepadRecovery.cpp
+        modules/raylib/src/Backends/Raylib/GamepadRecoveryWin32.cpp
         modules/raylib/src/Backends/Raylib/RaylibInputBackend.cpp
         modules/raylib/src/Backends/Raylib/RaylibRenderBackend.cpp
         modules/raylib/src/Backends/Raylib/RaylibPostChain.cpp
@@ -662,6 +664,7 @@ if(BRITE_BUILD_TESTS)
     endif()
     if(BRITE_BUILD_RAYLIB)
         list(APPEND BRITE_TEST_SOURCES
+            tests/GamepadRecoveryTests.cpp
             tests/MeshDataTests.cpp
             tests/ModelMaterialTests.cpp
             tests/ModelReadbackTests.cpp

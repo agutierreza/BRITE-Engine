@@ -313,9 +313,16 @@ static int MapGamepadAxis(GamepadAxisCode axis) {
     }
 }
 
+RaylibInputBackend::RaylibInputBackend() : m_gamepadPlatform(MakeSystemGamepadRecoveryPlatform()) {}
+
+RaylibInputBackend::~RaylibInputBackend() = default;
+
 void RaylibInputBackend::PollEvents() {
-    // raylib polls internally in EndDrawing/BeginDrawing or PollInputEvents.
-    // We don't necessarily need to call anything here for standard raylib.
+    // raylib polls its own input as a frame ends (EndDrawing, or PollInputEvents), so there is nothing to poll here --
+    // except, where the platform can lose one, a gamepad GLFW let go of: the slot this backend reads is the one asked
+    // after. Nothing is read while the pad is there.
+    if (m_gamepadPlatform)
+        m_gamepadRecovery.Update(::GetTime(), ::IsGamepadAvailable(0), *m_gamepadPlatform);
 }
 
 bool RaylibInputBackend::IsKeyDown(KeyCode key) {
