@@ -74,7 +74,8 @@ TEST(GamepadRecovery, APadLostWhileThePlatformHoldsItIsLookedForAtTheFirstRead) 
     EXPECT_TRUE(recovery.InLoss());
 }
 
-// Mutation: the loss not ended when the pad is available again -- reads go on at 4.0, 5.0, ...
+// Mutation: the loss not ended when the pad is available again -- InLoss() stays true. The reads do not go on (a frame
+// with the pad available returns before any read), so the counts below still pass under it; InLoss() is what kills it.
 TEST(GamepadRecovery, APadThatIsBackEndsTheLoss) {
     GamepadRecovery recovery;
     FakePlatform platform;
@@ -235,6 +236,31 @@ TEST(GamepadRecovery, ASecondLossGetsItsOwnLooks) {
     // connected) -> a look at 53, its first.
     const std::vector<double> looks = {5.0, 17.0, 29.0, 53.0};
     EXPECT_EQ(platform.looks, looks);
+}
+
+// Mutation: the look spacing carried from one loss to the next (the new loss's m_nextLookSeconds left at the last
+// loss's 3.0 + 10 = 13.0, not set to its start) -- the second loss makes no look by 12.0: one look, not two.
+TEST(GamepadRecovery, APadThatKeepsDroppingCostsAtMostALookASecond) {
+    GamepadRecovery recovery;
+    FakePlatform platform;
+    platform.connected[0] = true; // the platform holds the pad throughout; GLFW keeps letting go of it
+    // Gone at t = 2.0 and looked for at t = 3.0 (frame 384, the first case); the look brings it back for ONE frame,
+    // frame 385 (t = 3 + 1/128 s), and it is gone again from frame 386 (t = 3 + 2/128 s) to the end: the soonest a
+    // pad can come back and drop again.
+    const double backForOneFrame = 385.0 / FRAMES_PER_SECOND;
+    StepFrames(recovery, platform, 0, FrameAt(12.0), [&](double t) { return t < 2.0 || t == backForOneFrame; });
+
+    // Loss 1 starts at frame 256 (t = 2.0): user 0 read at frame 384 (t = 3.0), connected, the loss's first look ->
+    // look 1 at 3.0. The pad is available at frame 385: loss 1 ends. Gone at frame 386, t = 3 + 2/128 = 3.015625: loss
+    // 2 starts, with its own looks and no spacing from loss 1. Its first read is one interval later, t = 4.015625
+    // (frame 514), user 0, connected, no look yet in THIS loss -> look 2 at 4.015625, only 1 s + 2 frames after look 1
+    // although look 1's spacing ran to 13.0. Then users 1, 2, 3 are empty at 5.015625 to 7.015625 and again at 9.015625
+    // to 11.015625, and user 0 at 8.015625 is before this loss's next look (4.015625 + 10 = 14.015625): no more looks
+    // by t = 12.0. Two looks 1.015625 s apart, one interval and two frames: the closest two looks can ever be, so never
+    // more than one a second.
+    const std::vector<double> looks = {3.0, 4.015625};
+    EXPECT_EQ(platform.looks, looks);
+    EXPECT_TRUE(recovery.InLoss());
 }
 
 } // namespace
