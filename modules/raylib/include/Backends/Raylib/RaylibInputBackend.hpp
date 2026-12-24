@@ -1,6 +1,9 @@
 #pragma once
 
 #include "Backends/IInputBackend.hpp"
+#include "Backends/Raylib/GamepadRecovery.hpp"
+
+#include <memory>
 
 namespace BRITE {
 namespace Backends {
@@ -8,6 +11,11 @@ namespace Raylib {
 
 class RaylibInputBackend : public IInputBackend {
   public:
+    RaylibInputBackend();
+    ~RaylibInputBackend() override;
+
+    /// Once a frame. raylib polls its own input as a frame ends; this asks again for a gamepad GLFW let go of while the
+    /// system still holds it (see GamepadRecovery.hpp), on the platforms where that can happen.
     void PollEvents() override;
 
     bool IsKeyDown(KeyCode key) override;
@@ -31,6 +39,10 @@ class RaylibInputBackend : public IInputBackend {
     float GetGamepadAxis(GamepadAxisCode axis) override;
     bool IsGamepadAvailable() override;
     std::string GetGamepadName() override;
+
+  private:
+    GamepadRecovery m_gamepadRecovery;
+    std::unique_ptr<GamepadRecoveryPlatform> m_gamepadPlatform; // null where there is nothing to ask
 };
 
 } // namespace Raylib
