@@ -18,15 +18,24 @@
 // What it costs, measured on a laptop with one XInput pad. One XInputGetState read: ~0.33 ms on an empty user (worst
 // ~0.7 ms), ~0.03 ms on a connected one. ONE LOOK FOR PADS: ~41 ms (worst ~45 ms), spent on the thread that polls
 // input -- the frame's thread, so the frame a look is made in is that much longer -- because GLFW enumerates
-// DirectInput devices too. Looks are made only while a pad is lost, never more than one per LOOK_SPACING_SECONDS, and
-// at most LOOKS_PER_LOSS of them when the loss starts and again after each arrival (below).
+// DirectInput devices too. Looks are made only while a pad is lost: at most LOOKS_PER_LOSS of them when the loss starts
+// and again after each arrival, and WITHIN ONE LOSS never more than one per LOOK_SPACING_SECONDS (below).
+//
+// The spacing does not carry from one loss to the next: a pad that is gone again is a pad really gone, and each loss
+// needs its look, so each loss may look at its first read that finds a user connected. That read comes
+// READ_INTERVAL_SECONDS after the loss starts at the soonest, and a loss starts only at a frame after one where the pad
+// was available. So a pad that drops, is brought back by a look and drops again, over and over, costs at worst one look
+// every READ_INTERVAL_SECONDS plus two frames -- after the look's frame, one frame at least with the pad back (ending
+// the loss), then the frame it is gone again (starting the next), whose first read is an interval later: under one
+// ~41 ms look a second, about 4% of the frame thread's time, for as long as the pad keeps dropping.
 //
 // The rule:
 //   - Nothing at all is read while the pad is there, or while no pad was ever seen: only a pad that WENT starts a loss.
 //   - During a loss, ONE user is read every READ_INTERVAL_SECONDS, users in turn, so each of the XINPUT_USERS is read
 //     every 4 s; never a read every frame. The reads go on for as long as the loss lasts: about 0.33 ms a second.
-//   - A look is made only at a read that finds its user connected, LOOK_SPACING_SECONDS after the last look at the
-//     soonest, and only while the loss has looks left: LOOKS_PER_LOSS when it starts.
+//   - A look is made only at a read that finds its user connected, LOOK_SPACING_SECONDS after this loss's last look at
+//     the soonest (a loss's first look may be at its first read), and only while the loss has looks left:
+//     LOOKS_PER_LOSS when it starts.
 //   - An ARRIVAL gives the loss its LOOKS_PER_LOSS looks back (still LOOK_SPACING_SECONDS apart): a user read as not
 //     connected, then read as connected at a later read of the same user in the same loss -- a pad arriving, in
 //     XInput's eyes. It is seen at that user's next read, up to 4 s after the pad came.
@@ -36,9 +45,10 @@
 //     once in the loss's first XINPUT_USERS reads, before a second look can be made, so a pad connected at its first
 //     read still has looks to come.
 // So a platform that keeps claiming a pad GLFW will not open costs LOOKS_PER_LOSS looks and then only the reads; a pad
-// that goes and comes back, however long it was away, is looked for again; and a user that flickers in and out costs
-// at most one look every LOOK_SPACING_SECONDS. A loss ends the moment the pad is available again, whoever brought it
-// back (a look, or a replug's own arrival), and the next loss starts afresh: its own looks, every user unread.
+// that goes and comes back, however long it was away, is looked for again; and a user that flickers in and out during
+// one loss costs at most one look every LOOK_SPACING_SECONDS. A loss ends the moment the pad is available again,
+// whoever brought it back (a look, or a replug's own arrival), and the next loss starts afresh: its own looks, every
+// user unread, and no spacing carried over from the last loss's looks.
 
 #include <memory>
 

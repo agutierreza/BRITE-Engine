@@ -21,7 +21,7 @@ void GamepadRecovery::Update(double nowSeconds, bool padAvailable, GamepadRecove
         m_padSeen = false;
         m_inLoss = true;
         m_nextReadSeconds = nowSeconds + READ_INTERVAL_SECONDS;
-        m_nextLookSeconds = nowSeconds;
+        m_nextLookSeconds = nowSeconds; // no spacing carried from the last loss: this one may look at its first read
         m_nextUser = 0;
         m_looksLeft = LOOKS_PER_LOSS;
         for (bool& notConnected : m_readNotConnected)
